@@ -1002,3 +1002,57 @@
   box-shadow: none;
   border-radius: 12px;
 }
+
+/* falar com o assistente (veja VoiceAgent.jsx): o botão do microfone e o que está sendo ouvido */
+.agent-mic {
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--panel, transparent);
+  color: inherit;
+  cursor: pointer;
+}
+.agent-mic:hover:not(:disabled) {
+  border-color: var(--agent-accent, #7b5cf0);
+  color: var(--agent-accent, #7b5cf0);
+}
+.agent-compose .agent-mic.on {
+  background: radial-gradient(circle at 35% 30%, #c9b8ff, #7b5cf0 55%, #4b2bb8);
+  border-color: #7b5cf0;
+  color: #fff;
+  animation: agent-mic-pulse 1.6s ease-in-out infinite;
+}
+.agent-mic:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+@keyframes agent-mic-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--agent-accent, #7b5cf0) 45%, transparent); }
+  50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--agent-accent, #7b5cf0) 0%, transparent); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-mic.on { animation: none; }
+}
+.agent-voice-live {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 2px 4px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.agent-voice-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--agent-accent, #7b5cf0);
+}
+.agent-voice-partial {
+  font-style: italic;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.agent-voice-error {
+  color: var(--danger, #c0392b);
+}

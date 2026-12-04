@@ -447,11 +447,17 @@ pub fn to_openai(body: &Value, provider: &str) -> Value {
         let mut msg = json!({ "role": "assistant" });
         if !text.is_empty() {
             msg["content"] = json!(text);
+        } else if echo {
+            // o DeepSeek e o Kimi pedem o `content` mesmo numa resposta só com chamadas de ferramenta
+            msg["content"] = json!("");
         }
         if !calls.is_empty() {
             msg["tool_calls"] = json!(calls);
         }
-        if !reasoning.is_empty() {
+        // No modo de raciocínio, o DeepSeek e o Kimi recusam (400) uma resposta com ferramentas do pedido atual sem o
+        // `reasoning_content`, mesmo quando o modelo chamou a ferramenta sem raciocinar (aí ele vem vazio e não fica
+        // guardado): vai sempre, vazio se for o caso.
+        if !reasoning.is_empty() || (echo && i > current) {
             msg["reasoning_content"] = json!(reasoning);
         }
         out.push(msg);
@@ -594,6 +600,28 @@ mod tests {
         assert_eq!(r["tools"].as_array().unwrap().len(), 1);
         assert_eq!(r["tools"][0]["function"]["parameters"]["type"], "object");
         assert!(r.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn deepseek_recebe_o_raciocinio_mesmo_vazio_depois_de_uma_ferramenta() {
+        let mut c = convo();
+        // a chamada veio do DeepSeek sem raciocínio (nada guardado), e o pedido continua depois da ferramenta
+        c["messages"][1]["content"] = json!([{ "type": "tool_use", "id": "call_1", "name": "send_message", "input": {} }]);
+        let r = to_openai(&c, "deepseek");
+        let m = r["messages"].as_array().unwrap();
+        assert_eq!(m[2]["reasoning_content"], "");
+        assert_eq!(m[2]["content"], "");
+        assert_eq!(m[3]["role"], "tool");
+        // com raciocínio guardado, ele volta
+        c["messages"][1]["content"] = json!([
+            { "type": "oa_reasoning", "provider": "deepseek", "text": "pensei" },
+            { "type": "tool_use", "id": "call_1", "name": "send_message", "input": {} },
+        ]);
+        assert_eq!(to_openai(&c, "deepseek")["messages"][2]["reasoning_content"], "pensei");
+        // de um pedido anterior (antes da última mensagem da pessoa), não vai; e os outros provedores não recebem
+        c["messages"].as_array_mut().unwrap().push(json!({ "role": "user", "content": [{ "type": "text", "text": "e agora?" }] }));
+        assert!(to_openai(&c, "deepseek")["messages"][2].get("reasoning_content").is_none());
+        assert!(to_openai(&convo(), "mistral")["messages"][2].get("reasoning_content").is_none());
     }
 
     #[test]

@@ -2,7 +2,7 @@
 // servidor e canal com as notificações pessoais ("Receber notificações" e "Apenas quando mencionado").
 import { useState } from 'react';
 import { MessageSquare, Phone, UserRound, UserPlus, UserCheck, UserMinus, X, Music2, Ban, Settings, Check, Pencil } from 'lucide-react';
-import { useStore, DEFAULT_NOTIFY, channelNotifyLevel } from '../store.js';
+import { useStore, DEFAULT_NOTIFY, channelNotifyLevel, permsOf } from '../store.js';
 import { useConn } from './conn.jsx';
 import Avatar, { UserName } from './Avatar.jsx';
 import { PointMenu, Item } from './VoiceMenus.jsx';
@@ -31,6 +31,10 @@ export function UserMenu({ x, y, user, onClose }) {
   const useC = useConn();
   const me = useC((s) => s.me?.id);
   const isServer = useC((s) => s.kind === 'server');
+  // Convidados (conta temporária): sem amizade; um administrador do servidor aberto pode tirar o convidado.
+  const meGuest = useC((s) => Boolean(s.me?.guest));
+  const guestGuild = useC((s) => (user.guest && s.currentGuildId && s.guildData[s.currentGuildId]?.members?.some((m) => m.id === user.id) ? s.currentGuildId : null));
+  const canRemoveGuest = useC((s) => Boolean(guestGuild) && permsOf(s, guestGuild).admin);
   const friend = useC((s) => s.friends[user.id]?.status);
   const nudgeBlocked = useC((s) => Boolean(s.nudgeSettings?.nudgeBlocks.some((u) => u.id === user.id)));
   const blocked = useC((s) => Boolean(s.nudgeSettings?.blocks?.some((u) => u.id === user.id)));
@@ -83,7 +87,7 @@ export function UserMenu({ x, y, user, onClose }) {
         </Item>
       )}
       <Sep />
-      {isServer && !friend && !blocked && (
+      {isServer && !friend && !blocked && !user.guest && !meGuest && (
         <Item icon={UserPlus} onClick={act(() => st.sendFriendRequest(user.username))}>
           Adicionar amigo
         </Item>
@@ -114,6 +118,25 @@ export function UserMenu({ x, y, user, onClose }) {
       <CheckItem checked={nudgeBlocked} onClick={act(() => st.setNudgeBlocked(user.id, !nudgeBlocked))}>
         Não aceitar “chamar atenção”
       </CheckItem>
+      {canRemoveGuest && (
+        <>
+          <Sep />
+          <Item
+            icon={UserMinus}
+            danger
+            onClick={act(() =>
+              openModal({
+                type: 'confirm',
+                title: `Tirar ${name} do servidor?`,
+                text: 'A conta de convidado deixa de valer; as mensagens dela continuam. Para voltar, a pessoa precisa entrar pelo convite de novo.',
+                action: () => st.removeGuest(guestGuild, user.id),
+              }),
+            )}
+          >
+            Tirar convidado do servidor
+          </Item>
+        </>
+      )}
       {isServer && (
         <>
           <Sep />

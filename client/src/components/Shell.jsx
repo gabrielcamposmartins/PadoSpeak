@@ -64,6 +64,7 @@ import { FormattedText, Floating } from './Emotes.jsx';
 import { plain } from '../lib/text.js';
 import { useVoicePerson, voiceDropProps } from './VoiceMenus.jsx';
 import { GroupHeader, useCollapsed } from './Group.jsx';
+import { AgentTopPanel } from './VoiceAgent.jsx';
 
 // A conversa com o assistente só é baixada quando alguém a abre.
 
@@ -216,6 +217,8 @@ export function ProfileBar({ onMenu }) {
         )}
       </div>
       </div>
+      <AgentTopPanel />
+      <div className="pb-right">
       <div className="pb-controls glass">
         <button
           className={`gloss round${muted || deafened ? ' off' : ''}`}
@@ -243,6 +246,7 @@ export function ProfileBar({ onMenu }) {
         >
           <Settings size={18} />
         </button>
+      </div>
       </div>
     </header>
   );
@@ -903,6 +907,7 @@ function MemberRow({ m, isOn, ownerId, admin, guildId }) {
           {ownerId === m.id && <Crown size={13} className="crown" aria-label="Dono" />}
           {ownerId !== m.id && admin && <Shield size={13} className="crown admin-badge" aria-label="Administrador" />}
           {live && <span className="live">AO VIVO</span>}
+          {m.guest && <span className="guest-tag" title="Entrou pelo convite sem conta">convidado</span>}
         </span>
         {isOn && (game || fresh.bio || activity) && (
           <span className={`pm${game ? ' playing' : ''}`}>
@@ -1016,9 +1021,11 @@ function MemberGroup({ id, title, list, guild, memberPerms, online, dot }) {
 
 function MemberList({ onClose, overlay = true }) {
   const guild = useStore((s) => s.guilds.find((g) => g.id === s.currentGuildId));
-  const members = useStore((s) => s.guildData[s.currentGuildId]?.members) || [];
+  const listed = useStore((s) => s.guildData[s.currentGuildId]?.members) || [];
   const memberPerms = useStore((s) => s.guildData[s.currentGuildId]?.perms) || NO_PERMS;
   const online = useStore((s) => s.online);
+  // Convidados (conta temporária) só aparecem enquanto estão online.
+  const members = listed.filter((m) => !m.guest || online[m.id]);
   const roles = useRoles(guild?.id);
   const [mode, setMode] = useMembersGroup();
   const on = members.filter((m) => online[m.id]);

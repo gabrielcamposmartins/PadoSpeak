@@ -14336,3 +14336,381 @@ button.tile-hand {
 .android-check.bad {
   border-color: rgba(217, 83, 79, 0.45);
 }
+
+/* ---------- Convidados (entrar pelo convite só com o nome) ---------- */
+.invite-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 4px 0 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--panel);
+  border: 1px solid var(--panel-border);
+  box-shadow: var(--panel-shadow);
+  text-align: left;
+}
+.invite-banner.error-text {
+  display: block;
+}
+.invite-icon {
+  flex: none;
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  color: #fff;
+  font-weight: 700;
+  font-size: 17px;
+}
+.invite-icon img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.invite-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.invite-text b {
+  font-size: 16px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.invite-text small {
+  color: var(--muted);
+}
+.saved-guest {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0 4px;
+}
+.saved-guest .btn {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.guest-tag {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 8px;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  background: var(--area);
+  white-space: nowrap;
+  flex: none;
+}
+.guest-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  margin: 0 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--panel-border);
+  background: var(--panel);
+  color: var(--text);
+}
+.guest-notice > span {
+  flex: 1;
+  min-width: 0;
+}
+.guest-notice > svg {
+  flex: none;
+  color: var(--ico-blue);
+}
+.guest-invite small {
+  display: block;
+  margin-top: 4px;
+}
+.upgrade-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 420px;
+}
+.upgrade-form .btn {
+  align-self: flex-start;
+}
+
+/* Entrada como convidado: tema e cor favorita, compactos (valem na hora na página toda). */
+.guest-look {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.guest-look-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.guest-look-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+.guest-seg {
+  display: inline-flex;
+  border: 1px solid var(--gloss-border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.guest-seg button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 10px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--gloss);
+  border: 0;
+  cursor: pointer;
+}
+.guest-seg button + button {
+  border-left: 1px solid var(--gloss-border);
+}
+.guest-seg button.on {
+  background: var(--gloss-pressed);
+  font-weight: 600;
+  color: var(--ink);
+}
+.guest-dots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.guest-dot {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 30, 60, 0.28);
+  background: radial-gradient(circle at 35% 30%, color-mix(in srgb, var(--dot, #fff) 40%, #fff), var(--dot, #fff) 70%);
+  cursor: pointer;
+  flex: none;
+}
+.guest-dot.aero {
+  background: conic-gradient(#7fb8e6, #ffffff, #7fb8e6);
+}
+.guest-dot.on {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}
+.guest-hint {
+  color: var(--muted);
+  text-align: center;
+  line-height: 1.35;
+}
+
+/* Assistente ouvindo (veja VoiceAgent.jsx, AgentTopPanel): flutua no meio da barra de cena, sem empurrar nada, com a
+   altura das opções de áudio. Cresce para os lados com o texto até o limite e então desce em linhas (mais largo que alto). */
+.pb-right {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+:root[data-scene-off] .profile-bar .pb-right {
+  margin-left: auto;
+}
+/* o painel passa da borda de baixo da barra: quem recorta a cena é a própria arte, e a barra fica por cima do que
+   vem embaixo */
+.profile-bar.scene {
+  overflow: visible;
+  z-index: 15;
+}
+.profile-bar.scene > .scene-art {
+  overflow: hidden;
+}
+.profile-bar > .agent-top {
+  position: absolute;
+  z-index: 40;
+  top: 23px;
+  left: 50%;
+  translate: -50% 0;
+}
+html.framed .profile-bar > .agent-top {
+  top: calc(var(--frame-h) + 23px);
+}
+.agent-top {
+  width: max-content;
+  min-width: 240px;
+  max-width: min(600px, 44vw);
+  max-height: 60vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px 6px 12px;
+  border-radius: 22px;
+  font-size: 13px;
+  color: var(--text);
+  animation: agent-top-in 0.18s ease-out;
+}
+@keyframes agent-top-in {
+  from { opacity: 0; transform: translateY(-4px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-top { animation: none; }
+}
+.agent-top-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.agent-top-sec + .agent-top-sec {
+  padding-top: 6px;
+  border-top: 1px solid var(--glass-border);
+}
+.agent-top-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  /* 36 px + 6 px de cada lado + a borda = 50 px, a altura das opções de áudio */
+  min-height: 36px;
+}
+.agent-top-ico {
+  flex: none;
+  color: #7b5cf0;
+  filter: drop-shadow(0 0 3px rgba(123, 92, 240, 0.45));
+}
+.agent-top-sec.floor .agent-top-ico {
+  color: #7b5cf0;
+  animation: agent-mic-pulse 1.6s ease-in-out infinite;
+  border-radius: 50%;
+}
+.agent-top-sec.paused .agent-top-ico {
+  opacity: 0.55;
+  filter: none;
+}
+.agent-top-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.agent-top-label small {
+  font-weight: 400;
+  opacity: 0.85;
+}
+.agent-top-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-left: auto;
+}
+.agent-top-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.agent-top-btn:hover {
+  border-color: #7b5cf0;
+}
+.agent-top-btn.on {
+  background: radial-gradient(circle at 35% 30%, #c9b8ff, #7b5cf0 55%, #4b2bb8);
+  border-color: #7b5cf0;
+  color: #fff;
+}
+.agent-top-heard {
+  font-style: italic;
+  opacity: 0.92;
+  overflow-wrap: anywhere;
+}
+.agent-top-note {
+  font-size: 12px;
+  opacity: 0.85;
+}
+.agent-top-card {
+  padding: 6px 10px;
+  border-radius: 14px;
+  background: color-mix(in srgb, #7b5cf0 12%, transparent);
+  border: 1px solid color-mix(in srgb, #7b5cf0 30%, transparent);
+  overflow-wrap: anywhere;
+}
+.agent-top-reply {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  margin-top: 3px;
+}
+.agent-top-reply:empty {
+  display: none;
+}
+.agent-top-reply svg {
+  flex: none;
+  position: relative;
+  top: 2px;
+}
+.voice-agent-word small,
+.voice-agent-intro {
+  display: block;
+  margin-top: 4px;
+}
+/* no celular a barra é estreita: o painel desce logo abaixo dela, na largura da tela (e, dentro de uma conversa,
+   onde a barra some, fica embaixo do cabeçalho da conversa) */
+.mobile-app .profile-bar > .agent-top,
+.mobile-app .agent-top {
+  translate: none;
+  position: fixed;
+  top: calc(env(safe-area-inset-top, 0px) + 92px);
+  right: 8px;
+  left: 8px;
+  width: auto;
+  max-width: none;
+  min-width: 0;
+  max-height: 40vh;
+  z-index: 60;
+}
+.mobile-app .agent-top-float .agent-top {
+  top: calc(env(safe-area-inset-top, 0px) + 62px);
+}
+
+.voice-agent-block small {
+  display: block;
+  margin: 2px 0 6px;
+}
+.voice-agent-blocked {
+  list-style: none;
+  margin: 0 0 6px;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.voice-agent-blocked li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass);
+}

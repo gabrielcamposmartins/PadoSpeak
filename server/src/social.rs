@@ -477,6 +477,10 @@ async fn request_friend(State(app): AppState, AuthUser(me, _): AuthUser, Json(bo
     if other.id == me.id {
         return Err(bad("Você não pode adicionar a si mesmo"));
     }
+    // a conta de convidado é temporária e não tem amigos (dá para conversar no privado pelo servidor)
+    if other.guest {
+        return Err(not_found("Nenhum usuário com esse nome. Confira maiúsculas, acentos e o @."));
+    }
     match block_between(&app, &me.id, &other.id).await? {
         Some(true) => return Err(bad("Você bloqueou essa pessoa. Desbloqueie para mandar um pedido de amizade.")),
         Some(false) => return Err(ApiError::new(StatusCode::FORBIDDEN, "Não foi possível mandar o pedido de amizade")),

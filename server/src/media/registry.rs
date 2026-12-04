@@ -400,6 +400,25 @@ impl Registry {
         self.remote_with("search", false).into_iter().next()
     }
 
+    /// Nó que chega ao servidor de modelos de voz (veja `crate::voice_models`): anuncia `voice` e, no último
+    /// batimento, disse que o ASR e o TTS da máquina dele respondem.
+    pub fn voice_node(&self) -> Option<String> {
+        let s = self.inner.lock().unwrap();
+        let mut list: Vec<&String> = s
+            .links
+            .iter()
+            .filter(|(_, l)| l.last_beat.elapsed() <= DEAD_AFTER && l.caps.iter().any(|c| c == "voice") && l.load["voice"].as_bool() == Some(true))
+            .map(|(id, _)| id)
+            .collect();
+        list.sort_by_key(|id| (s.priority.get(*id).copied().unwrap_or(0), (*id).clone()));
+        list.first().map(|id| (*id).clone())
+    }
+
+    /// O nome de um nó ligado (o do painel).
+    pub fn node_name(&self, id: &str) -> Option<String> {
+        self.inner.lock().unwrap().links.get(id).map(|l| l.name.clone())
+    }
+
     /// Nó que busca a música no lugar do principal.
     pub fn music_node(&self) -> Option<String> {
         if self.settings().music_relay == "off" {
@@ -560,6 +579,23 @@ mod tests {
         assert_eq!(reg.search_node().as_deref(), Some("c"));
         assert_eq!(SfuMode::parse("qualquer"), SfuMode::All);
         assert_eq!(SfuMode::parse(SfuMode::Voice.as_str()), SfuMode::Voice);
+    }
+
+    #[tokio::test]
+    async fn assistente_por_voz_so_no_no_com_o_servidor_de_modelos() {
+        let reg = Registry::new(MediaSettings::default());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let a = reg.attach(&hello("a", &["sfu", "voice"]), "A", "1.2.3.4", tx.clone());
+        let b = reg.attach(&hello("b", &["sfu"]), "B", "5.6.7.8", tx.clone());
+        // anuncia, mas o ASR e o TTS da máquina dele ainda não responderam
+        assert_eq!(reg.voice_node(), None);
+        reg.beat("b", b, json!({ "voice": true }));
+        assert_eq!(reg.voice_node(), None, "nó antigo, sem \"voice\"");
+        reg.beat("a", a, json!({ "voice": true }));
+        assert_eq!(reg.voice_node().as_deref(), Some("a"));
+        assert_eq!(reg.node_name("a").as_deref(), Some("A"));
+        reg.beat("a", a, json!({ "voice": false }));
+        assert_eq!(reg.voice_node(), None);
     }
 
     #[tokio::test]

@@ -35,6 +35,7 @@ import { storage } from '../lib/api.js';
 import { ConnProvider, useConn, useConnKey } from './conn.jsx';
 import { GroupHeader, useCollapsed } from './Group.jsx';
 import { LATEST_NOTES } from './Modals.jsx';
+import { GuestNotice } from './GuestEntry.jsx';
 
 /** Referência estável: seletores do zustand não podem devolver um array novo a cada leitura. */
 const NOBODY = [];
@@ -642,6 +643,14 @@ function AddFriend() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const online = useStore((s) => Boolean(s.me));
+  const guest = useStore((s) => Boolean(s.me?.guest));
+  if (guest)
+    return (
+      <div className="add-friend">
+        <h3>Adicionar amigo</h3>
+        <GuestNotice text="Convidados não têm amigos, mas conversam no privado com quem está no servidor. Crie uma conta para adicionar amigos." />
+      </div>
+    );
   return (
     <div className="add-friend">
       <h3>Adicionar amigo</h3>
@@ -724,6 +733,7 @@ export function FriendsPage() {
   const online = useStore((s) => s.online);
   const noGuilds = useStore((s) => s.guilds.length === 0);
   const serverOnline = useStore((s) => Boolean(s.me));
+  const guestMe = useStore((s) => Boolean(s.me?.guest));
   const lanPeers = useLanPeers();
   const all = Object.values(friends).sort((a, b) => plain(a.user.displayName).localeCompare(plain(b.user.displayName)));
   const list = {
@@ -757,6 +767,7 @@ export function FriendsPage() {
       </header>
       <div className="friends-body">
         <ServerNotice />
+        {guestMe && tab !== 'add' && <GuestNotice />}
         {serverOnline && noGuilds && tab !== 'add' && (
           <div className="no-guilds">
             <div>

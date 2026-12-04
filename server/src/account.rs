@@ -863,6 +863,7 @@ async fn create_google_user(app: &App, gid: &GoogleId) -> Result<User, String> {
         bio_color: None,
         banner_color: None,
         lan: false,
+        guest: false,
         message_color: None,
     };
     app.db

@@ -254,6 +254,8 @@ const VOICE_RESUME_GRACE: std::time::Duration = std::time::Duration::from_secs(2
 /// sem isto a pessoa ficaria no canal como fantasma até o TCP desistir (de 15 min a 1 h). Conta como
 /// queda: o lugar fica guardado pela folga de sempre (`VOICE_RESUME_GRACE`).
 const VOICE_SILENCE: std::time::Duration = std::time::Duration::from_secs(45);
+/// Código com que o app fecha a conexão para abrir outra na hora (`reconnectNow` em realtime.js): não é saída.
+const RECONNECT_CLOSE: u16 = 4000;
 /// Intervalo do ping do WebSocket que o servidor manda a toda conexão (ver o `writer` em `run`).
 const KEEPALIVE_PING: std::time::Duration = std::time::Duration::from_secs(50);
 /// Depois de o servidor subir, quem conecta está voltando (reinício/atualização): sem "ficou online".
@@ -592,6 +594,53 @@ impl Hub {
             let first = s.voice.get(ch)?.first()?;
             Some((ch.clone(), if first.dm_users.is_some() { String::new() } else { first.guild_id.clone() }))
         })
+    }
+
+    /// Publica uma mensagem num canal de texto de servidor em nome de `author` sem passar pelo acesso dele (as
+    /// respostas do @assistente, veja `crate::voice_agent`).
+    pub async fn post_as(&self, app: &Arc<App>, guild_id: &str, channel_id: &str, author: &User, content: &str, reply_to: Option<&str>) -> Result<(), String> {
+        let content: String = content.trim().chars().take(4000).collect();
+        if content.is_empty() {
+            return Err("mensagem vazia".into());
+        }
+        let mut msg = Message {
+            id: uuid::Uuid::new_v4().to_string(),
+            channel_id: channel_id.to_string(),
+            content,
+            created_at: crate::now_ms(),
+            edited_at: None,
+            author: author.clone(),
+            reply_to: None,
+            reply: None,
+            reactions: Vec::new(),
+            expires_at: None,
+            pinned: false,
+            poll: None,
+        };
+        if let Some(r) = reply_to.filter(|r| !r.is_empty()) {
+            msg.reply = reply_ref(app, "messages", "channel_id", r, channel_id).await;
+            msg.reply_to = msg.reply.as_ref().map(|r| r.id.clone());
+        }
+        app.db
+            .execute(
+                "INSERT INTO messages (id, channel_id, author_id, content, created_at, reply_to) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                libsql::params![msg.id.as_str(), channel_id, author.id.as_str(), app.db.cipher.seal(&msg.content), msg.created_at, msg.reply_to.clone()],
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut payload = serde_json::to_value(&msg).unwrap_or_default();
+        payload["guildId"] = json!(guild_id);
+        self.to_channel(guild_id, channel_id, "message:new", &payload);
+        Ok(())
+    }
+
+    /// Os ids de quem está num canal de voz agora (sem repetir quem entrou por dois aparelhos).
+    pub fn voice_user_ids(&self, channel_id: &str) -> Vec<String> {
+        let s = self.state.lock().unwrap();
+        let mut ids: Vec<String> = s.voice.get(channel_id).map(|list| list.iter().map(|p| p.user.id.clone()).collect()).unwrap_or_default();
+        ids.sort();
+        ids.dedup();
+        ids
     }
 
     /// Canal de voz (e guild) em que a conexão está.
@@ -1338,7 +1387,13 @@ impl Hub {
                         Some(Ok(WsMessage::Text(text))) => {
                             if let Ok(req) = serde_json::from_str::<Request>(&text) {
                                 pings |= req.op == "ping";
-                                if let Some(no) = self.module_refusal(&req.op) {
+                                // Convidado: nada da rede local nem das pesquisas do assistente.
+                                let refusal = if user.guest && crate::guests::guest_op_blocked(&req.op) {
+                                    Some(json!({ "error": crate::guests::GUEST_REFUSAL }))
+                                } else {
+                                    self.module_refusal(&req.op)
+                                };
+                                if let Some(no) = refusal {
                                     if let Some(id) = req.id {
                                         let _ = tx.send(json!({ "re": id, "d": no }).to_string());
                                     }
@@ -1358,8 +1413,10 @@ impl Hub {
                                 }
                             }
                         }
-                        Some(Ok(WsMessage::Close(_))) => {
-                            closed_by_app = true;
+                        Some(Ok(WsMessage::Close(frame))) => {
+                            // 4000: o app está só trocando de conexão (rede nova, servidor sem responder) e
+                            // volta para a chamada em seguida; o lugar fica guardado como numa queda.
+                            closed_by_app = !matches!(frame, Some(f) if f.code == RECONNECT_CLOSE);
                             break;
                         }
                         None | Some(Err(_)) => break,
@@ -1696,6 +1753,10 @@ impl Hub {
                         .channel(&ch.id)
                         .detail(json!({ "id": msg.id, "text": reply_preview(&msg.content) })),
                 );
+                // @assistente: o assistente do servidor responde no canal (se o servidor ligou)
+                if !is_poll {
+                    crate::voice_agent::on_text_message(app, &ch.guild_id, &ch.id, user, &msg.id, &msg.content);
+                }
                 // Push para quem pediu aviso das mensagens deste canal (ou foi citado com @).
                 if app.push.is_some() {
                     let (app, ch, author, content) = (app.clone(), ch.clone(), user.clone(), msg.content.clone());
@@ -1730,10 +1791,18 @@ impl Hub {
                     return self.edit_dm_message(app, user, op, &message_id, &str_field("content")).await;
                 };
                 let is_author = author == user.id;
+                // quem administra o servidor apaga e edita as mensagens dos outros
+                let admin = is_author
+                    || owner == user.id
+                    || crate::api::member_perms(app, &guild_id, &user.id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|p| crate::api::perm::has(p, crate::api::perm::ADMIN));
 
                 if op == "message:edit" {
                     let content = str_field("content").trim().to_string();
-                    if !is_author {
+                    if !is_author && !admin {
                         return err("Sem permissão");
                     }
                     if content.is_empty() || content.chars().count() > 4000 {
@@ -1752,18 +1821,14 @@ impl Hub {
                         return err("Erro ao editar");
                     }
                     self.to_channel(&guild_id, &channel_id, "message:updated", json!({ "id": message_id, "channelId": channel_id, "content": content, "editedAt": edited_at }));
-                    app.audit(
-                        crate::audit::Entry::new(&guild_id, "message.edit", &user.id)
-                            .channel(&channel_id)
-                            .detail(json!({ "id": message_id, "before": reply_preview(&app.db.cipher.reveal(&sealed)), "text": reply_preview(&content) })),
-                    );
+                    let mut entry = crate::audit::Entry::new(&guild_id, "message.edit", &user.id)
+                        .channel(&channel_id)
+                        .detail(json!({ "id": message_id, "before": reply_preview(&app.db.cipher.reveal(&sealed)), "text": reply_preview(&content) }));
+                    if !is_author {
+                        entry = entry.target(&author);
+                    }
+                    app.audit(entry);
                 } else {
-                    let admin = owner == user.id
-                        || crate::api::member_perms(app, &guild_id, &user.id)
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some_and(|p| crate::api::perm::has(p, crate::api::perm::ADMIN));
                     if !is_author && !admin {
                         return err("Sem permissão");
                     }

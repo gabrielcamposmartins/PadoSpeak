@@ -697,6 +697,16 @@ CREATE TABLE IF NOT EXISTS channel_roles (
 CREATE INDEX IF NOT EXISTS idx_channel_roles_role ON channel_roles(role_id);
 "#,
     ),
+    (
+        31,
+        r#"
+-- Convidados (veja `crate::guests`): o convite do servidor deixa quem não tem conta entrar só com o nome.
+-- `guests` = o servidor aceita convidados. A conta de convidado (`origin = 'guest'`, sem senha) vale até
+-- `guest_until` (renovado a cada uso); vencida, sai do servidor e perde as sessões (as mensagens ficam).
+ALTER TABLE guilds ADD COLUMN guests INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN guest_until INTEGER;
+"#,
+    ),
 ];
 
 impl Db {

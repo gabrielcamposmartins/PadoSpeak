@@ -40,6 +40,21 @@ export const saveServerUrl = (url) => storage.set(SERVER_KEY, normalizeUrl(url) 
 export const loadToken = (url, scope) => storage.get(tokenKey(url, scope));
 export const saveToken = (url, t, scope) => storage.set(tokenKey(url, scope), t);
 
+/**
+ * Conta de convidado guardada neste aparelho (entrou pelo convite só com o nome): `{ token, id, name, guild }`.
+ * Fica mesmo depois de sair, para voltar como a mesma pessoa; some ao esquecer, ao criar a conta ou se vencer.
+ */
+const guestKey = (url) => `padospeak.guest:${url}`;
+export function loadGuest(url) {
+  try {
+    const g = JSON.parse(storage.get(guestKey(url)) || 'null');
+    return g?.token ? g : null;
+  } catch {
+    return null;
+  }
+}
+export const saveGuest = (url, g) => storage.set(guestKey(url), g ? JSON.stringify(g) : null);
+
 export class ApiError extends Error {
   /** `data`: o resto da resposta (ex.: `retryAfter` ms e `attemptsLeft` do login). */
   constructor(status, message, data) {

@@ -18,6 +18,7 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod files;
+pub mod guests;
 pub mod host;
 pub mod hub;
 pub mod lan;
@@ -40,6 +41,8 @@ pub mod ratelimit;
 pub mod roles;
 pub mod tls;
 pub mod turn;
+pub mod voice_agent;
+pub mod voice_models;
 
 pub use config::HostConfig;
 pub use host::{HostManager, HostStatus};

@@ -17,6 +17,7 @@ import { storage } from '../lib/api.js';
 import { RichText } from './Emotes.jsx';
 import { useLayout } from '../lib/layout.js';
 import { requestContext, scopeLabel } from '../lib/agentContext.js';
+import { useAgentVoice, AgentMicButton } from './VoiceAgent.jsx';
 import './agent.css';
 
 const SUGGESTIONS = [
@@ -163,6 +164,8 @@ export default function AgentPopover({ page = false }) {
   };
   const [sending, setSending] = useState(false);
   const [draft, setDraft] = useState(null); // o que acabou de ser mandado, enquanto a resposta não vem
+  // conversar por voz (o pedido falado aparece como o mandado, enquanto a resposta não vem)
+  const voice = useAgentVoice({ onAsk: (t) => setDraft(t) });
   const [error, setError] = useState(null);
   const status = useStore((s) => s.agentStatus);
   const isOwner = useStore((s) => Boolean(s.appAdmin?.owner));
@@ -192,7 +195,9 @@ export default function AgentPopover({ page = false }) {
   // O pedido roda no servidor em segundo plano: quando ele termina, chega `agent:done` e a resposta é buscada.
   const doneTick = useStore((s) => s.agentDone);
   useEffect(() => {
-    if (doneTick) load(true);
+    if (!doneTick) return;
+    load(true);
+    if (voice.on) setDraft(null);
   }, [doneTick]);
 
   // o dono mudou quem usa a chave do app: confere de novo se dá para pedir
@@ -284,7 +289,7 @@ export default function AgentPopover({ page = false }) {
 
   const items = data?.items || [];
   const pending = data?.pending || [];
-  const working = sending || data?.busy;
+  const working = sending || data?.busy || voice.state === 'thinking';
   // o tamanho escolhido, sem passar da tela (no celular, só a altura)
   const sz = resize.size;
   const style = page
@@ -493,6 +498,7 @@ export default function AgentPopover({ page = false }) {
           }}
           aria-label="Mensagem para o assistente"
         />
+        {data?.voice && <AgentMicButton voice={voice} disabled={!data?.ready || data?.full} />}
         <button className="go round" type="submit" disabled={!text.trim() || working} title="Mandar" aria-label="Mandar">
           <SendHorizontal size={17} />
         </button>

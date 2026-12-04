@@ -256,6 +256,7 @@ impl HostManager {
         }
         // Arquivos e áudios vencidos somem (com a mensagem que os mostrava).
         crate::files::spawn_sweeper(app.clone());
+        crate::guests::spawn_sweeper(app.clone());
         crate::audit::spawn_writer(app.clone(), audit_rx);
         crate::hub::spawn_call_notices(app.clone());
         // Canais privados: o hub precisa saber quem vê cada um antes da primeira conexão.
@@ -265,6 +266,7 @@ impl HostManager {
         let router = Router::new()
             .merge(crate::api::router())
             .merge(crate::social::router())
+            .merge(crate::guests::router())
             .merge(crate::lan::router())
             .merge(crate::stickers::router())
             .merge(crate::sounds::router())
@@ -277,6 +279,7 @@ impl HostManager {
             .merge(crate::search::router())
             .merge(crate::backgrounds::router())
             .merge(crate::agent::router())
+            .merge(crate::voice_agent::router())
             .merge(crate::media::router())
             .merge(crate::modules::router())
             .merge(crate::roles::router())

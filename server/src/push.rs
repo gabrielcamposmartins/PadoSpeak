@@ -271,6 +271,7 @@ mod tests {
             bio_color: None,
             banner_color: None,
             lan: false,
+            guest: false,
             message_color: None,
         };
         let note = |from| Note { title: "Bia".into(), body: "oi".into(), tag: "dm:1".into(), url: "/?dm=1".into(), kind: "message", from };

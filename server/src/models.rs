@@ -22,6 +22,9 @@ pub struct User {
     /// Perfil de outro PC da rede local, conectado como convidado (só nos nós locais).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lan: bool,
+    /// Conta temporária de quem entrou pelo convite sem conta (só o nome; veja `crate::guests`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest: bool,
     /// Cor padrão das mensagens da pessoa (`#rrggbb`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_color: Option<String>,
@@ -39,6 +42,7 @@ pub const USER_COLS_LEN: i32 = 11;
 pub fn user_at(r: &Row, start: i32) -> DbResult<User> {
     let id: String = r.get(start)?;
     let avatar_at: Option<i64> = r.get(start + 4)?;
+    let origin: Option<String> = r.get(start + 8)?;
     Ok(User {
         avatar_url: avatar_url(&id, avatar_at),
         id,
@@ -48,7 +52,8 @@ pub fn user_at(r: &Row, start: i32) -> DbResult<User> {
         bio: r.get::<Option<String>>(start + 5)?.unwrap_or_default(),
         name_color: r.get(start + 6)?,
         bio_color: r.get(start + 7)?,
-        lan: r.get::<Option<String>>(start + 8)?.as_deref() == Some("lan"),
+        lan: origin.as_deref() == Some("lan"),
+        guest: origin.as_deref() == Some("guest"),
         banner_color: r.get(start + 9)?,
         message_color: r.get(start + 10)?,
     })
@@ -155,12 +160,14 @@ pub struct Guild {
     pub sounds: bool,
     /// Pessoas cujos sons rápidos ninguém ouve neste servidor (decidido por um administrador).
     pub sound_mutes: Vec<String>,
+    /// O convite deixa quem não tem conta entrar como convidado (só com o nome; veja `crate::guests`).
+    pub guests: bool,
 }
 
 pub const GUILD_COLS: &str = "g.id, g.name, g.icon_color, g.owner_id, g.invite_code, g.icon_at, g.default_perms, g.file_ttl_ms, \
-     g.voice_ttl_ms, g.background_at, g.msg_color, g.msg_color_mode, g.move_sound, g.sounds, g.sound_mutes";
+     g.voice_ttl_ms, g.background_at, g.msg_color, g.msg_color_mode, g.move_sound, g.sounds, g.sound_mutes, g.guests";
 /// Quantas colunas `GUILD_COLS` ocupa (as seguintes começam neste índice).
-pub const GUILD_COLS_LEN: i32 = 15;
+pub const GUILD_COLS_LEN: i32 = 16;
 pub fn guild_from_row(r: &Row) -> DbResult<Guild> {
     let id: String = r.get(0)?;
     let icon_at: Option<i64> = r.get(5)?;
@@ -180,6 +187,7 @@ pub fn guild_from_row(r: &Row) -> DbResult<Guild> {
         move_sound: r.get::<i64>(12)? != 0,
         sounds: r.get::<i64>(13)? != 0,
         sound_mutes: serde_json::from_str(&r.get::<String>(14)?).unwrap_or_default(),
+        guests: r.get::<i64>(15)? != 0,
     })
 }
 

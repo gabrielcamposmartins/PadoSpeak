@@ -7,6 +7,8 @@ import { InstallCard } from './Mobile.jsx';
 import { isDesktop, DOWNLOAD_URL } from '../lib/env.js';
 import { isStandalone, isTouch } from '../lib/layout.js';
 import { useLoginLock, LoginLock } from './LoginLock.jsx';
+import { useInvite, InviteBanner, GuestForm, SavedGuest } from './GuestEntry.jsx';
+import { loadGuest } from '../lib/api.js';
 
 /**
  * Criar conta pelo e-mail com o @ escolhido (`handle`). Se a pessoa não mexeu no @ (`explicit` falso), ele
@@ -86,6 +88,32 @@ export default function AuthPage() {
 
   const bootText = useStore((s) => s.bootText);
   const bodyRef = useFitWindow();
+  // Link de convite aberto sem conta (só no navegador): o servidor e, se ele aceita, entrar como convidado.
+  const invite = useInvite();
+  const guestsOk = !isDesktop && Boolean(invite?.info?.guests);
+  // O que já existe neste aparelho: um convidado guardado ou uma conta de verdade que já entrou aqui.
+  const [savedGuest] = useState(() => (isDesktop ? null : loadGuest(serverUrl)));
+  const hasAccount = Boolean(lastProfile(base));
+  // Convite que aceita convidados (menos atrito para quem chega): o convidado guardado do mesmo servidor entra
+  // direto; quem já tem conta neste aparelho fica em "Entrar"; o resto abre em "Sem conta".
+  useEffect(() => {
+    if (!guestsOk) return;
+    if (savedGuest && savedGuest.guild === invite.info.guild.id) {
+      setBusy(true);
+      useStore
+        .getState()
+        .continueAsGuest()
+        .finally(() => {
+          // a conta guardada venceu (ou foi tirada): segue para entrar com outro nome
+          if (!useStore.getState().me) {
+            setBusy(false);
+            setMode('guest');
+          }
+        });
+      return;
+    }
+    if (!hasAccount) setMode((m) => (m === 'login' ? 'guest' : m));
+  }, [guestsOk]);
 
   const update = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
   // Criar conta pelo e-mail: o @ acompanha o nome de exibição (ou o e-mail) até a pessoa escrever o dela.
@@ -181,7 +209,9 @@ export default function AuthPage() {
             </span>
           </div>
 
-          {mode === 'forgot' ? null : known ? (
+          {!isDesktop && <InviteBanner invite={invite} base={serverUrl} />}
+
+          {mode === 'forgot' || mode === 'guest' || invite ? null : known ? (
             <div className="auth-known" aria-hidden="true">
               <Avatar user={known} base={base} size={104} status="on" />
             </div>
@@ -198,6 +228,17 @@ export default function AuthPage() {
 
           {mode !== 'forgot' && (
           <div className="aero-tabs" role="tablist" aria-label="Acesso">
+            {guestsOk && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'guest'}
+                className={`tab${mode === 'guest' ? ' on' : ''}`}
+                onClick={() => switchTo('guest')}
+              >
+                Sem conta
+              </button>
+            )}
             <button
               type="button"
               role="tab"
@@ -218,8 +259,11 @@ export default function AuthPage() {
             </button>
           </div>
           )}
+          {!isDesktop && mode !== 'forgot' && mode !== 'reset' && <SavedGuest key={mode} serverUrl={serverUrl} />}
 
-          {mode === 'forgot' ? (
+          {mode === 'guest' ? (
+            <GuestForm code={invite?.code} />
+          ) : mode === 'forgot' ? (
             <ForgotForm
               base={serverUrl}
               onBack={() => switchTo('login')}
@@ -354,7 +398,7 @@ export default function AuthPage() {
           </form>
           )}
           {/* Fora do formulário: o código do Google (app do Windows) não pode enviar o login. */}
-          {mode !== 'reset' && mode !== 'forgot' && options.google && (
+          {mode !== 'reset' && mode !== 'forgot' && mode !== 'guest' && options.google && (
             <div className="auth-google">
               <div className="auth-or">
                 <span>ou</span>
@@ -381,7 +425,7 @@ export default function AuthPage() {
           {/* No celular/tablet: instalar como app (PWA) — botão ou o passo a passo do iPhone/iPad. */}
           {!isDesktop && <InstallCard />}
           {/* No navegador: convite para baixar o app (perfil local, rede local, bandeja do Windows). */}
-          {offerWindowsApp && (
+          {offerWindowsApp && mode !== 'guest' && (
             <div className="auth-download">
               <span>ou use o app</span>
               <a className="btn secondary block" href={DOWNLOAD_URL}>

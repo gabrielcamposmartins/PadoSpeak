@@ -104,6 +104,9 @@ import { fmtSize, fmtLeft, useNow, DownloadLink, ttlWords } from './Files.jsx';
 import { plain, visibleLength } from '../lib/text.js';
 import changelogMd from '../changelog.md?raw';
 import { useLoginLock, LoginLock } from './LoginLock.jsx';
+import { GuestNotice, UpgradeForm } from './GuestEntry.jsx';
+import { GuildVoiceAgent } from './VoiceAgent.jsx';
+import { SURFACES } from '../lib/palettes.js';
 import {
   HOTKEY_ACTIONS,
   AGENT_HOTKEY,
@@ -156,21 +159,7 @@ export const ACCENTS = [
   ['#4c6d86', 'Grafite'],
 ];
 
-/**
- * Paleta pronta da cor dos painéis (o branco do tema claro e o azul-marinho do escuro). Vale só o tom: no claro
- * vira um vidro bem clarinho dessa cor e no escuro, um fundo profundo dela.
- */
-export const SURFACES = [
-  ['#7fb8e6', 'Gelo'],
-  ['#5fd3c4', 'Água'],
-  ['#7ed39a', 'Menta'],
-  ['#c3dc6a', 'Limão'],
-  ['#f2c46b', 'Areia'],
-  ['#f4a07a', 'Pêssego'],
-  ['#f28fb5', 'Rosa'],
-  ['#b49af0', 'Lavanda'],
-  ['#9aa5b1', 'Grafite'],
-];
+export { SURFACES } from '../lib/palettes.js';
 
 /** Escolha de cor: paleta pronta, seletor livre e "padrão". */
 function ColorChoice({ value, onChange, palette, label, defaultLabel = 'Padrão' }) {
@@ -297,8 +286,61 @@ function useAction(fn, close) {
   return { busy, error, run };
 }
 
+/** Configurações → Conta: o convidado vê como criar a conta no lugar de e-mail, senha e @. */
+function AccountOrUpgrade() {
+  const guest = useStore((s) => Boolean(s.me?.guest));
+  if (!guest) return <AccountSettings />;
+  return (
+    <>
+      <div className="settings-sec">Conta de convidado</div>
+      <p className="sub">
+        Você entrou pelo convite só com o nome. Esta conta fica guardada neste aparelho e vale só no servidor do convite. Crie
+        uma conta para entrar de qualquer aparelho, adicionar amigos e participar de outros servidores.
+      </p>
+      <UpgradeForm />
+    </>
+  );
+}
+
+/** Convidado criando a conta (o @ e a senha): continua no servidor, com as conversas. */
+function UpgradeModal({ close }) {
+  return (
+    <>
+      <div className="modal-body">
+        <h2>Criar conta</h2>
+        <p className="sub">
+          Com uma conta você entra de qualquer aparelho, adiciona amigos e participa de outros servidores. Suas conversas e
+          este servidor continuam.
+        </p>
+        <UpgradeForm onDone={close} />
+      </div>
+      <div className="modal-foot">
+        <span />
+        <button className="btn" onClick={close}>
+          Agora não
+        </button>
+      </div>
+    </>
+  );
+}
+
 function GuildModal({ close }) {
   const me = useStore((s) => s.me);
+  if (me?.guest)
+    return (
+      <>
+        <div className="modal-body">
+          <h2>Outros servidores</h2>
+          <GuestNotice text="Como convidado, você fica só no servidor do convite. Crie uma conta para criar ou entrar em outros servidores." />
+        </div>
+        <div className="modal-foot">
+          <span />
+          <button className="btn" onClick={close}>
+            Fechar
+          </button>
+        </div>
+      </>
+    );
   if (!me)
     return (
       <>
@@ -532,7 +574,12 @@ function ChannelModal({ close, guildId, channelType, channelId }) {
 
 const isLoopback = (url) => /^https?:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:|\/|$)/i.test(url);
 
-function InviteModal({ close, guild }) {
+function InviteModal({ close, guild: opened }) {
+  // o servidor ao vivo (a opção de convidados muda daqui ou de outro administrador)
+  const guild = useStore((s) => s.guilds.find((g) => g.id === opened.id)) || opened;
+  const perms = usePerms(useStore, guild.id);
+  const localNode = useStore((s) => s.config?.localNode);
+  const [savingGuests, setSavingGuests] = useState(false);
   const serverUrl = useStore((s) => s.serverUrl);
   const addresses = useStore((s) => s.config?.addresses) || [];
   // Quem hospeda costuma estar conectado via localhost; o convite precisa do endereço na rede.
@@ -586,6 +633,40 @@ function InviteModal({ close, guild }) {
             login.
           </small>
         </div>
+        {/* Convidados: quem não tem conta entra pelo link só com o nome (conta temporária, só neste servidor). */}
+        {!localNode && (perms.admin || guild.guests) && (
+          <div className="field guest-invite">
+            {perms.admin ? (
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={Boolean(guild.guests)}
+                  disabled={savingGuests}
+                  onChange={async (e) => {
+                    const on = e.target.checked;
+                    setSavingGuests(true);
+                    try {
+                      await useStore.getState().updateGuild(guild.id, { guests: on });
+                    } catch (err) {
+                      useStore.getState().notify(err.message);
+                    } finally {
+                      setSavingGuests(false);
+                    }
+                  }}
+                />
+                <span>Quem não tem conta pode entrar como convidado</span>
+              </label>
+            ) : (
+              <span>Quem não tem conta pode entrar como convidado</span>
+            )}
+            <small>
+              {guild.guests
+                ? 'Pelo link, a pessoa informa só o nome e ganha uma conta temporária: vê os canais deste servidor e conversa no privado com quem está nele. Ela pode criar uma conta depois, se quiser.'
+                : 'Ligado, a pessoa informa só o nome e ganha uma conta temporária, só deste servidor.'}
+              {perms.admin && guild.guests ? ' Desligar tira os convidados que estão no servidor.' : ''}
+            </small>
+          </div>
+        )}
       </div>
       <div className="modal-foot">
         <span />
@@ -2008,7 +2089,7 @@ function SettingsModal({ close, tab: startTab, focus }) {
           )}
           {tab === 'conta' && (
             <section className="settings-col">
-              <AccountSettings />
+              <AccountOrUpgrade />
               <HiddenProfile />
               <BlockedUsers />
             </section>
@@ -2385,7 +2466,7 @@ function ProfileCard({ close, userId }) {
                 <Phone size={16} /> Ligar
               </button>
             )}
-            {isServer && !status && !blocked && (
+            {isServer && !status && !blocked && !user?.guest && !me?.guest && (
               <button className="btn secondary" onClick={run(() => sendFriendRequest(user.username))}>
                 <UserPlus size={16} /> Adicionar amigo
               </button>
@@ -3629,6 +3710,7 @@ const SETTING_LABELS = {
   msgColorMode: 'regra da cor das mensagens',
   moveSound: 'som ao mover alguém',
   sounds: 'sons rápidos',
+  guests: 'convidados sem conta',
 };
 const permNames = (bits) =>
   PERM_OPTIONS.filter((o) => (bits & o.bit) !== 0)
@@ -3644,6 +3726,14 @@ function describe(e, channelName) {
   switch (e.kind) {
     case 'member.join':
       return <>{a} entrou no servidor</>;
+    case 'guest.join':
+      return <>{a} entrou como convidado</>;
+    case 'guest.remove':
+      return (
+        <>
+          {a} tirou o convidado {t} do servidor
+        </>
+      );
     case 'member.leave':
       return <>{a} saiu do servidor</>;
     case 'voice.join':
@@ -4068,6 +4158,7 @@ function GuildSettingsModal({ guildId, tab: startTab }) {
                       <small className="check-hint">Desligado, ninguém toca sons para os outros nos canais deste servidor.</small>
                     </span>
                   </label>
+                  <GuildVoiceAgent guildId={guildId} />
                 </>
               )}
               {!perms.admin && (
@@ -4140,6 +4231,7 @@ const MODALS = {
   guild: GuildModal,
   channel: ChannelModal,
   invite: InviteModal,
+  upgrade: UpgradeModal,
   confirm: ConfirmModal,
   settings: SettingsModal,
   guildSettings: GuildSettingsModal,

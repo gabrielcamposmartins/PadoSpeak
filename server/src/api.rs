@@ -63,7 +63,8 @@ pub fn check_username(username: &str) -> ApiResult<()> {
         return Err(bad("Usuário deve ter 3–24 caracteres (letras, números, _ ou .)"));
     }
     // "@everyone" avisa todos do canal: ninguém pode ter esse nome.
-    if username.eq_ignore_ascii_case("everyone") {
+    // "@assistente" chama o assistente do servidor no chat (veja `crate::voice_agent`)
+    if username.eq_ignore_ascii_case("everyone") || username.eq_ignore_ascii_case("assistente") {
         return Err(ApiError::new(StatusCode::CONFLICT, "Nome de usuário já em uso"));
     }
     Ok(())
@@ -163,6 +164,10 @@ impl FromRequestParts<Arc<App>> for AuthUser {
             .unwrap_or_default()
             .to_string();
         match auth::session_user(&app.db, &token).await? {
+            // Conta de convidado (`crate::guests`): fora do que ela usa, a mesma resposta para tudo.
+            Some(user) if user.guest && crate::guests::guest_blocked(&parts.method, parts.uri.path()) => {
+                Err(ApiError::new(StatusCode::FORBIDDEN, crate::guests::GUEST_REFUSAL))
+            }
             Some(user) => Ok(AuthUser(user, token)),
             None => Err(ApiError::new(StatusCode::UNAUTHORIZED, "Não autenticado")),
         }
@@ -551,7 +556,7 @@ async fn register(
         .and_then(|d| crate::models::fit_formatted(&d, crate::models::NAME_MAX, crate::models::NAME_RAW_MAX))
         .filter(|d| crate::models::visible_len(d) > 0)
         .unwrap_or_else(|| username.clone());
-    let user = User { id: new_id(), username, display_name, avatar_color: random_color(), avatar_url: None, bio: String::new(), name_color: None, bio_color: None, banner_color: None, lan: false, message_color: None };
+    let user = User { id: new_id(), username, display_name, avatar_color: random_color(), avatar_url: None, bio: String::new(), name_color: None, bio_color: None, banner_color: None, lan: false, guest: false, message_color: None };
     let hash = auth::hash_password(body.password).await;
     app.db
         .execute(
@@ -682,6 +687,7 @@ async fn recover_local(
                 bio_color: None,
                 banner_color: None,
                 lan: false,
+                guest: false,
                 message_color: None,
             };
             app.db
@@ -748,7 +754,9 @@ async fn logout(State(app): AppState, AuthUser(_, token): AuthUser) -> ApiResult
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn me(AuthUser(user, _): AuthUser) -> Json<User> {
+async fn me(State(app): AppState, AuthUser(user, _): AuthUser) -> Json<User> {
+    // convidado abrindo o app: a conta temporária continua valendo
+    crate::guests::touch(&app, &user).await;
     Json(user)
 }
 
@@ -762,7 +770,7 @@ async fn list_guilds(State(app): AppState, AuthUser(user, _): AuthUser) -> ApiRe
         .db
         .query_all(&sql, [user.id.as_str()], |r| {
             let mut g = guild_from_row(r)?;
-            if !perm::has(r.get::<i64>(GUILD_COLS_LEN)?, perm::INVITE) {
+            if user.guest || !perm::has(r.get::<i64>(GUILD_COLS_LEN)?, perm::INVITE) {
                 g.invite_code = String::new();
             }
             Ok(g)
@@ -850,31 +858,41 @@ async fn join_guild(
         .query_one("SELECT id FROM guilds WHERE invite_code = ?1", [code], |r| r.get::<String>(0))
         .await?
         .ok_or_else(|| not_found("Convite inválido"))?;
-    if !is_member(&app, &guild_id, &user.id).await? {
-        app.db
-            .execute(
-                "INSERT INTO guild_members (guild_id, user_id, joined_at) VALUES (?1, ?2, ?3)",
-                libsql::params![guild_id.as_str(), user.id.as_str(), crate::now_ms()],
-            )
-            .await?;
-        app.hub.join_guild(&user.id, &guild_id);
-        app.hub.to_guild(&guild_id, "member:joined", json!({ "guildId": guild_id, "user": user }));
-        app.audit(crate::audit::Entry::new(&guild_id, "member.join", &user.id));
-        if app.push.is_some() {
-            let (app, user, guild_id) = (app.clone(), user.clone(), guild_id.clone());
-            tokio::spawn(async move {
-                let body = format!("{} entrou no servidor", crate::models::plain_text(&user.display_name));
-                crate::hub::notify_guild(&app, &guild_id, &user, None, &body, &format!("member:{guild_id}"), "/", |_, n| n.members).await;
-            });
-        }
-    }
+    add_member(&app, &guild_id, &user).await?;
     let perms = member_perms(&app, &guild_id, &user.id).await?.unwrap_or(0);
     let full = guild_full(&app, &guild_id, &user.id).await?.ok_or_else(|| not_found("Servidor não encontrado"))?;
     Ok(Json(mask_invite(full, perms)))
 }
 
+/// Põe a pessoa no servidor (convite aceito ou convidado entrando) e avisa quem está nele.
+pub async fn add_member(app: &Arc<App>, guild_id: &str, user: &User) -> ApiResult<()> {
+    if is_member(app, guild_id, &user.id).await? {
+        return Ok(());
+    }
+    app.db
+        .execute(
+            "INSERT INTO guild_members (guild_id, user_id, joined_at) VALUES (?1, ?2, ?3)",
+            libsql::params![guild_id, user.id.as_str(), crate::now_ms()],
+        )
+        .await?;
+    app.hub.join_guild(&user.id, guild_id);
+    app.hub.to_guild(guild_id, "member:joined", json!({ "guildId": guild_id, "user": user }));
+    app.audit(crate::audit::Entry::new(guild_id, if user.guest { "guest.join" } else { "member.join" }, &user.id));
+    if app.push.is_some() {
+        let (app, user, guild_id) = (app.clone(), user.clone(), guild_id.to_string());
+        tokio::spawn(async move {
+            let what = if user.guest { "entrou como convidado" } else { "entrou no servidor" };
+            let body = format!("{} {what}", crate::models::plain_text(&user.display_name));
+            crate::hub::notify_guild(&app, &guild_id, &user, None, &body, &format!("member:{guild_id}"), "/", |_, n| n.members).await;
+        });
+    }
+    Ok(())
+}
+
 async fn get_guild(State(app): AppState, AuthUser(user, _): AuthUser, Path(id): Path<String>) -> ApiResult<Json<GuildFull>> {
     let perms = member_perms(&app, &id, &user.id).await?.ok_or_else(|| not_found("Servidor não encontrado"))?;
+    // o convidado nunca vê o convite (não convida ninguém)
+    let perms = if user.guest { perms & !perm::INVITE } else { perms };
     Ok(Json(mask_invite(guild_full(&app, &id, &user.id).await?.ok_or_else(|| not_found("Servidor não encontrado"))?, perms)))
 }
 
@@ -1059,6 +1077,17 @@ async fn update_guild(
     if let Some(on) = body.get("sounds").and_then(Value::as_bool) {
         app.db.execute("UPDATE guilds SET sounds = ?1 WHERE id = ?2", libsql::params![on as i64, id.as_str()]).await?;
         changes.insert("sounds".into(), json!(on));
+    }
+    // Convidados: o convite deixa quem não tem conta entrar só com o nome. Desligar tira os que estão no servidor.
+    if let Some(on) = body.get("guests").and_then(Value::as_bool) {
+        if app.lan.is_some() && on {
+            return Err(bad("O perfil local não tem convidados"));
+        }
+        app.db.execute("UPDATE guilds SET guests = ?1 WHERE id = ?2", libsql::params![on as i64, id.as_str()]).await?;
+        changes.insert("guests".into(), json!(on));
+        if !on {
+            crate::guests::remove_all(&app, &id).await;
+        }
     }
     if !changes.is_empty() {
         app.audit(crate::audit::Entry::new(&id, "settings.guild", &user.id).detail(Value::Object(changes)));

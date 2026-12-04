@@ -12,7 +12,7 @@
  * As chaves aparecem escondidas (início e fim); o olho busca a chave inteira no servidor.
  */
 import { useEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, Trash2, Copy, Plus, KeyRound, Building2, Server, Cpu, Users, UserPlus, X, Repeat, CalendarClock, RefreshCw, Coins, Loader2, Globe } from 'lucide-react';
+import { Eye, EyeOff, Trash2, Copy, Plus, KeyRound, Building2, Server, Cpu, Users, UserPlus, X, Repeat, CalendarClock, RefreshCw, Coins, Loader2, Globe, AudioLines } from 'lucide-react';
 import { isTauri } from '../lib/env.js';
 import Avatar, { UserName } from './Avatar.jsx';
 import { plain } from '../lib/text.js';
@@ -323,6 +323,7 @@ export default function AgentKeys({ scope = 'me' }) {
       {admin && <AppRepeat info={info} canEdit={canEdit} busy={busy} run={run} api={api} />}
       {admin && info.search && <AppSearch info={info} canEdit={canEdit} busy={busy} run={run} api={api} />}
       {admin && <AppUsage api={api} />}
+      {admin && <AppVoice api={api} />}
       {admin && <AppJobs api={api} />}
     </div>
   );
@@ -829,6 +830,78 @@ const USAGE_RANGES = [
   [0, 'Tudo'],
 ];
 const fmtTokens = (n) => new Intl.NumberFormat('pt-BR', { notation: n >= 10000 ? 'compact' : 'standard', maximumFractionDigits: 1 }).format(n || 0);
+
+/**
+ * Assistente por voz (painel): o servidor de modelos de voz (direto ou pelo nó de mídia), se o reconhecimento de voz
+ * e a voz respondem, e a voz das respostas (só o dono escolhe). Os administradores de cada servidor ligam o
+ * assistente nos canais de voz nas configurações do servidor.
+ */
+function AppVoice({ api }) {
+  const [data, setData] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const load = () =>
+    api()
+      .get('/api/admin/agent/voice')
+      .then(setData, (e) => useStore.getState().notify(e.message));
+  useEffect(() => {
+    load();
+  }, []);
+  const st = data?.status;
+  const route = st?.route === 'direct' ? 'direto (VOICE_ASR_URL e VOICE_TTS_URL)' : st?.route === 'node' ? `pelo nó de mídia “${st.node}”` : null;
+  const speakers = st?.tts?.speakers?.length ? st.tts.speakers : [data?.speaker].filter(Boolean);
+  const pick = async (speaker) => {
+    setBusy(true);
+    try {
+      const d = await api().put('/api/admin/agent/voice', { speaker });
+      setData((cur) => ({ ...cur, speaker: d.speaker }));
+    } catch (e) {
+      useStore.getState().notify(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const ok = (v) => (v ? 'respondendo' : 'sem resposta');
+  return (
+    <div className="agent-access agent-voice">
+      <div className="settings-sec agent-jobs-head">
+        <AudioLines size={14} aria-hidden="true" /> Voz
+        <button type="button" className="gloss mini" title="Conferir de novo" aria-label="Conferir o servidor de modelos de voz" onClick={load}>
+          <RefreshCw size={13} />
+        </button>
+      </div>
+      {!data ? (
+        <p className="kv">Carregando…</p>
+      ) : !route ? (
+        <p className="kv">
+          Sem servidor de modelos de voz: ligue um nó de mídia na máquina com o servidor de modelos (ele é encontrado sozinho em 127.0.0.1:8770 e
+          8775), ou defina VOICE_ASR_URL e VOICE_TTS_URL neste servidor.
+        </p>
+      ) : (
+        <>
+          <p className="kv">
+            Servidor de modelos {route}. Reconhecimento de voz: {ok(st.asr?.ok)}
+            {st.asr?.model ? ` (${st.asr.model})` : ''}. Voz: {ok(st.tts?.ok)}
+            {st.tts?.model ? ` (${st.tts.model})` : ''}.{st.error ? ` ${st.error}.` : ''}
+          </p>
+          <label className="field">
+            <span>Voz das respostas</span>
+            <select value={data.speaker} disabled={!data.owner || busy} onChange={(e) => pick(e.target.value)}>
+              {speakers.map((v) => (
+                <option key={v} value={v}>
+                  {v}
+                </option>
+              ))}
+            </select>
+          </label>
+        </>
+      )}
+      <p className="kv">
+        Cada pessoa com acesso ao assistente pode falar com ele na janela dele (o botão do microfone). Nos canais de voz, quem liga são os
+        administradores de cada servidor, nas configurações do servidor.
+      </p>
+    </div>
+  );
+}
 
 /** Tokens gastos com o assistente por pessoa (painel): no período escolhido, com a parte paga pela chave da própria pessoa. */
 function AppUsage({ api }) {

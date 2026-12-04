@@ -46,11 +46,22 @@ pub struct NodeConfig {
     /// Pesquisar na internet pelo nó para o assistente (`MEDIA_SEARCH=off` desliga): sai pela internet desta
     /// máquina, que os buscadores sem chave não bloqueiam como bloqueiam os datacenters.
     pub search: bool,
+    /// Repassar o assistente por voz ao servidor de modelos desta máquina (`MEDIA_VOICE=off` desliga; veja
+    /// `crate::voice_models`). Só é usado quando o ASR e o TTS respondem.
+    pub voice: bool,
+    /// Onde estão o ASR e o TTS (`VOICE_ASR_URL`, `VOICE_TTS_URL`; padrão: nesta máquina, 8770 e 8775).
+    pub voice_asr: String,
+    pub voice_tts: String,
+}
+
+fn voice_url(key: &str, default: &str) -> String {
+    std::env::var(key).ok().map(|v| v.trim().trim_end_matches('/').to_string()).filter(|v| v.starts_with("http://") || v.starts_with("https://")).unwrap_or_else(|| default.to_string())
 }
 
 impl NodeConfig {
     /// `MEDIA_JOIN` (código de pareamento, do Painel → Mídia), `SFU_UDP_PORT` (padrão 3479),
-    /// `SFU_PUBLIC_IP`, `MEDIA_SFU=off`, `POT=off`, `MEDIA_MUSIC=off`, `MEDIA_SEARCH=off`.
+    /// `SFU_PUBLIC_IP`, `MEDIA_SFU=off`, `POT=off`, `MEDIA_MUSIC=off`, `MEDIA_SEARCH=off`, `MEDIA_VOICE=off`,
+    /// `VOICE_ASR_URL`, `VOICE_TTS_URL`.
     pub fn from_env(data_dir: PathBuf) -> Result<Self, String> {
         let env = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let off = |k: &str| env(k).is_some_and(|v| matches!(v.to_lowercase().as_str(), "0" | "off" | "false" | "no"));
@@ -66,6 +77,9 @@ impl NodeConfig {
             pot: !off("POT"),
             music: !off("MEDIA_MUSIC"),
             search: !off("MEDIA_SEARCH"),
+            voice: !off("MEDIA_VOICE"),
+            voice_asr: voice_url("VOICE_ASR_URL", crate::voice_models::ASR_DEFAULT),
+            voice_tts: voice_url("VOICE_TTS_URL", crate::voice_models::TTS_DEFAULT),
         })
     }
 
@@ -79,6 +93,9 @@ impl NodeConfig {
             pot: true,
             music: true,
             search: true,
+            voice: true,
+            voice_asr: voice_url("VOICE_ASR_URL", crate::voice_models::ASR_DEFAULT),
+            voice_tts: voice_url("VOICE_TTS_URL", crate::voice_models::TTS_DEFAULT),
         })
     }
 }
@@ -123,6 +140,8 @@ struct Shared {
     /// Tokens e músicas que este nó já serviu (vão no batimento; o painel mostra).
     pot_served: std::sync::atomic::AtomicU64,
     music_served: std::sync::atomic::AtomicU64,
+    /// O ASR e o TTS desta máquina responderam na última conferência (vai no batimento).
+    voice_ok: std::sync::atomic::AtomicBool,
 }
 
 impl MediaNode {
@@ -158,11 +177,15 @@ impl MediaNode {
             pot: tokio::sync::Mutex::new(None),
             pot_served: Default::default(),
             music_served: Default::default(),
+            voice_ok: Default::default(),
         });
         tokio::spawn(shared.clone().forward_events(rx));
         tokio::spawn(shared.clone().run());
         if shared.cfg.pot {
             tokio::spawn(shared.clone().prepare_pot());
+        }
+        if shared.cfg.voice {
+            tokio::spawn(shared.clone().watch_voice());
         }
         Ok(Arc::new(Self { shared }))
     }
@@ -254,6 +277,9 @@ impl Shared {
         if self.cfg.search {
             caps.push("search".into());
         }
+        if self.cfg.voice {
+            caps.push("voice".into());
+        }
         let lan: Vec<String> = crate::tls::lan_addresses().iter().filter(|ip| ip.is_ipv4()).map(|ip| ip.to_string()).collect();
         // O `hello` vai com a hora do servidor: o relógio deste computador pode estar errado (sem sincronizar),
         // e o principal recusa diferenças de mais de um minuto (proteção contra repetir um `hello` antigo).
@@ -334,6 +360,7 @@ impl Shared {
                         "pot": pot,
                         "potServed": self.pot_served.load(Ordering::Relaxed),
                         "musicServed": self.music_served.load(Ordering::Relaxed),
+                        "voice": self.voice_ok.load(Ordering::Relaxed),
                     });
                     sink.send(TMsg::Text(json!({ "t": "beat", "load": load }).to_string().into())).await.map_err(|e| format!("ligação caiu: {e}"))?;
                 }
@@ -383,6 +410,18 @@ impl Shared {
     fn on_cmd(self: Arc<Self>, op: &str, d: Value) {
         let s = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
         match op {
+            "voice.asr" if self.cfg.voice => {
+                let base = control::ws_base(&self.cfg.pairing.url);
+                let ticket = s("ticket");
+                if ticket.is_empty() || ticket.len() > 64 {
+                    return;
+                }
+                tokio::spawn(async move { crate::voice_models::node_asr(&base, &ticket, &self.cfg.voice_asr).await });
+            }
+            "voice.tts" if self.cfg.voice => {
+                let base = control::ws_base(&self.cfg.pairing.url);
+                tokio::spawn(async move { crate::voice_models::node_tts(&base, &d, &self.cfg.voice_tts).await });
+            }
             "music.fetch" => {
                 let base = control::ws_base(&self.cfg.pairing.url);
                 self.music_served.fetch_add(1, Ordering::Relaxed);
@@ -436,6 +475,7 @@ impl Shared {
                     p.ping(&self.http).await
                 }
             }
+            "voice.status" if self.cfg.voice => crate::voice_models::probe(&self.cfg.voice_asr, &self.cfg.voice_tts).await,
             "music.resolve" if self.cfg.music => self.music.resolve(&d).await,
             "music.info" if self.cfg.music => self.music.info(&d).await,
             "web.search" if self.cfg.search => {
@@ -449,6 +489,29 @@ impl Shared {
                 }
             }
             _ => json!({ "error": "Este nó não faz isso" }),
+        }
+    }
+
+    /// Confere de tempos em tempos se o servidor de modelos desta máquina responde (ele pode subir depois do nó,
+    /// ou cair): o principal só manda o assistente por voz para cá quando os dois respondem.
+    async fn watch_voice(self: Arc<Self>) {
+        let mut was = None;
+        loop {
+            let v = crate::voice_models::probe(&self.cfg.voice_asr, &self.cfg.voice_tts).await;
+            let ok = v["asr"]["ok"] == true && v["tts"]["ok"] == true;
+            self.voice_ok.store(ok, Ordering::Relaxed);
+            if was != Some(ok) {
+                if ok {
+                    self.logs.info("Nó de mídia: servidor de modelos de voz encontrado (assistente por voz)");
+                } else if was.is_some() {
+                    self.logs.warn("Nó de mídia: o servidor de modelos de voz parou de responder");
+                }
+                was = Some(ok);
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(if ok { 30 } else { 60 })) => {}
+                _ = self.stop.cancelled() => return,
+            }
         }
     }
 

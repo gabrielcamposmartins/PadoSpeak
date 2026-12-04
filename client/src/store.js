@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { createApi, loadToken, saveToken, savedServerUrl, saveServerUrl, normalizeUrl, ApiError, storage } from './lib/api.js';
+import { createApi, loadToken, saveToken, loadGuest, saveGuest, savedServerUrl, saveServerUrl, normalizeUrl, ApiError, storage } from './lib/api.js';
 import { forgetSticker } from './lib/stickerCache.js';
 import { Realtime } from './lib/realtime.js';
 import { VoiceClient } from './lib/voice.js';
@@ -21,6 +21,7 @@ import { NearbyProbe, deviceLabel } from './lib/nearby.js';
 import { voiceOn, musicOn, rolesOn } from './modules.js';
 import { GestureController } from './lib/gestures/controller.js';
 import { showFx, GESTURE_FX } from './lib/callfx.js';
+import { startListening, playSpeech, stopSpeech } from './lib/voiceAgent.js';
 
 /*
  * Conexões
@@ -325,6 +326,83 @@ export function createConnStore({ key, kind, base, primary = false }) {
         return { nearbyOk };
       }),
   });
+  // Assistente nos canais de voz (veja server/src/voice_agent.rs): com o assistente ligado no servidor da chamada,
+  // a minha voz vai à parte para ele (só quando há fala) e as respostas tocam para todos da chamada.
+  let callListener = null; // { key, ctl, stream, dead }
+  const voiceAgentAsked = new Set();
+  const voiceAgentContext = () => {
+    const now = new Date();
+    return { localTime: now.toLocaleString('pt-BR', { dateStyle: 'full', timeStyle: 'short' }), tzOffset: -now.getTimezoneOffset() };
+  };
+  const setCallAgent = (patch) => store.setState((s) => (s.callAgent ? { callAgent: { ...s.callAgent, ...patch } } : {}));
+  const onCallAgentEvent = (ev) => {
+    switch (ev.type) {
+      case 'ready':
+        store.setState({ callAgentPaused: ev.paused ? { by: ev.paused } : null });
+        callListener?.ctl.setPaused(Boolean(ev.paused));
+        return setCallAgent({ state: 'listening', word: ev.word || store.getState().callAgent?.word, error: null });
+      case 'partial':
+        return setCallAgent({ partial: ev.text });
+      case 'armed':
+        return setCallAgent({ state: 'armed', partial: null });
+      case 'final':
+        return setCallAgent({ partial: null, state: 'listening' });
+      case 'busy':
+        return notify('O assistente ainda está cuidando do seu pedido anterior.', 'info');
+      case 'error':
+        if (ev.text) return; // a resposta não virou voz: o texto já aparece na chamada
+        return setCallAgent({ error: ev.error });
+      case 'failed':
+        // o assistente só diz que não conseguiu; o motivo fica no console de quem pediu
+        return console.warn('[assistente do servidor]', ev.detail);
+      case 'down':
+      case 'closed':
+        if (callListener) callListener.dead = true;
+        return setCallAgent({ state: 'off', partial: null, error: ev.type === 'down' ? 'O assistente não está ouvindo agora (sem conexão com o servidor de modelos de voz).' : null });
+      default:
+    }
+  };
+  const syncCallAgent = () => {
+    if (!primary) return;
+    const s = store.getState();
+    const v = s.voice;
+    const gid = v?.channelId && !v.dm ? v.guildId : null;
+    // todos da chamada veem quando o assistente está ouvindo (não só quem tem acesso a ele)
+    if (gid && s.config?.agent === true && !(gid in s.voiceAgent) && !voiceAgentAsked.has(gid)) {
+      voiceAgentAsked.add(gid);
+      api
+        .get(`/api/agent/voice/guilds/${gid}`)
+        .then((d) => {
+          store.setState((st) => ({ voiceAgent: { ...st.voiceAgent, [gid]: d } }));
+          syncCallAgent();
+        })
+        .catch(() => voiceAgentAsked.delete(gid));
+    }
+    const g = gid && s.voiceAgent[gid];
+    const mic = voiceClient?.mic;
+    // o assistente da chamada é o do dono do servidor: qualquer pessoa da chamada fala com ele (menos quem pausou para si)
+    const key = gid && g?.enabled && g?.available && g?.ownerReady && !g?.blockedMe && !prefs().voiceAgentOff && mic ? v.channelId : null;
+    if (!key) {
+      if (callListener) {
+        callListener.ctl.stop();
+        callListener = null;
+      }
+      if (s.callAgent) store.setState({ callAgent: null });
+      return;
+    }
+    if (callListener?.key === key) {
+      if (callListener.stream !== mic && !callListener.dead) {
+        callListener.stream = mic;
+        callListener.ctl.replaceStream(mic);
+      }
+      if (s.callAgent?.word !== g.word) setCallAgent({ word: g.word });
+      return;
+    }
+    callListener?.ctl.stop();
+    store.setState({ callAgent: { channelId: v.channelId, state: 'connecting', word: g.word, partial: null, error: null } });
+    const ctl = startListening({ base: baseUrl, token, mode: 'call', channelId: v.channelId, stream: mic, context: voiceAgentContext, onEvent: onCallAgentEvent });
+    callListener = { key, ctl, stream: mic, dead: false };
+  };
   const typingTimers = new Map();
   // Perfis já abertos (userId -> resposta de /api/users/{id}): o perfil abre na hora e se atualiza por trás.
   const profiles = new Map();
@@ -470,6 +548,15 @@ export function createConnStore({ key, kind, base, primary = false }) {
     agentAllowed: null, // o assistente está liberado para mim (o dono pode liberar só para algumas pessoas)
     agentOpen: false, // o balão do assistente aberto por cima da tela
     agentFocus: 0, // muda para o balão pôr o cursor na caixa de mensagem (atalho do assistente)
+    // Assistente nos canais de voz (veja server/src/voice_agent.rs): guildId -> { enabled, word, available }, e
+    // na chamada de agora: a escuta (state: connecting | listening | armed | off; partial; word) e a última
+    // resposta ({ by, state: thinking | speak | error, ask, text, at }).
+    voiceAgent: {},
+    callAgent: null,
+    callAgentLast: null,
+    callAgentFloor: null, // { by }: quem disse a palavra e está ditando o pedido (o assistente ouve só essa pessoa)
+    callAgentPaused: null, // { by }: o dono do servidor pausou o assistente para todos nesta chamada
+    windowAgent: null, // o assistente da janela ouvindo: { state, partial, error, ask, reply }
     music: {}, // canal de voz -> estado da fila (music:state)
     serverOffset: 0, // relógio do servidor − relógio local (ms)
     musicLibrary: { guildId: null, favorites: [], top: [] }, // favoritas e mais tocadas
@@ -507,6 +594,11 @@ export function createConnStore({ key, kind, base, primary = false }) {
       const next = { ...prefs(), ...patch };
       ui().setState({ prefs: next });
       savePrefs(next);
+      if ('voiceAgentOff' in patch) {
+        // pausar para mim: não manda a voz e para de ouvir as respostas na hora
+        if (patch.voiceAgentOff) stopSpeech();
+        syncCallAgent();
+      }
     },
     goHost: () => ui().setState({ phase: 'host' }),
     leaveHost: () => ui().setState({ phase: 'app' }),
@@ -565,9 +657,50 @@ export function createConnStore({ key, kind, base, primary = false }) {
         const [me, ...lists] = await fresh;
         await get().enterApp(me, lists);
       } catch (e) {
-        if (e instanceof ApiError && e.status === 401) setToken(null);
+        if (e instanceof ApiError && e.status === 401) {
+          if (loadGuest(baseUrl)?.token === token) saveGuest(baseUrl, null);
+          setToken(null);
+        }
         set({ phase: 'auth' });
       }
+    },
+
+    /** Convite aberto sem conta: o servidor, quantos membros e se aceita convidados. */
+    inviteInfo: (code) => api.get(`/api/invites/${encodeURIComponent(code)}`),
+
+    /** Entra pelo convite só com o nome (conta de convidado, guardada neste aparelho para voltar depois). */
+    async enterAsGuest(code, name) {
+      const res = await api.post(`/api/invites/${encodeURIComponent(code)}/guest`, { name });
+      saveGuest(baseUrl, { token: res.token, id: res.user.id, name: res.user.displayName, guild: res.guildId });
+      // o convite já foi usado: a abertura não tenta entrar no servidor de novo
+      if (/^\/invite\//.test(location.pathname)) history.replaceState(null, '', '/');
+      setToken(res.token);
+      await get().enterApp(res.user);
+      return res.user;
+    },
+
+    /** Volta como o convidado guardado neste aparelho. */
+    async continueAsGuest() {
+      const g = loadGuest(baseUrl);
+      if (!g) return;
+      setToken(g.token);
+      await get().boot();
+    },
+
+    /** Esquece o convidado guardado neste aparelho (a sessão dele acaba). */
+    async forgetGuest() {
+      const g = loadGuest(baseUrl);
+      saveGuest(baseUrl, null);
+      if (!g) return;
+      await fetch(`${baseUrl}/api/auth/logout`, { method: 'POST', headers: { authorization: `Bearer ${g.token}` } }).catch(() => {});
+    },
+
+    /** O convidado cria a conta (o @ e a senha): continua no servidor, com as conversas. */
+    async upgradeGuest(form) {
+      const me = await api.post('/api/me/upgrade', form);
+      saveGuest(baseUrl, null);
+      set({ me });
+      return me;
     },
 
     /** Troca o endereço desta conexão (o token salvo passa a ser o do endereço novo). */
@@ -601,7 +734,9 @@ export function createConnStore({ key, kind, base, primary = false }) {
       if (primary && !isDesktop) await disablePush(store).catch(() => {});
       // e os outros programas do computador param de usar o assistente com esta conta
       if (primary && isTauri && kind === 'server') await syncMcp(false);
-      await api.post('/api/auth/logout').catch(() => {});
+      // Convidado: a sessão continua guardada neste aparelho para voltar como a mesma pessoa ("Esquecer" encerra).
+      const keepGuest = get().me?.guest && loadGuest(baseUrl)?.token === token;
+      if (!keepGuest) await api.post('/api/auth/logout').catch(() => {});
       // a conversa com o assistente e o rascunho guardados neste aparelho saem junto com a conta
       if (primary) {
         try {
@@ -702,10 +837,14 @@ export function createConnStore({ key, kind, base, primary = false }) {
       const invite = location.pathname.match(/^\/invite\/([\w-]+)/);
       if (invite) {
         history.replaceState(null, '', '/');
-        try {
-          return await get().joinGuild(invite[1]);
-        } catch (e) {
-          get().notify(e.message);
+        if (me.guest) {
+          get().notify('Como convidado, você fica só no servidor do seu convite. Crie uma conta para entrar em outros.');
+        } else {
+          try {
+            return await get().joinGuild(invite[1]);
+          } catch (e) {
+            get().notify(e.message);
+          }
         }
       }
       if (guilds[0] && currentLayout() !== 'phone') get().selectGuild(guilds[0].id);
@@ -866,9 +1005,33 @@ export function createConnStore({ key, kind, base, primary = false }) {
             me: s.me?.id === u.id ? u : s.me,
             friends,
             dms: s.dms.map((d) => (d.recipient.id === u.id ? { ...d, recipient: u } : d)),
+            guildData: Object.fromEntries(
+              Object.entries(s.guildData).map(([id, g]) => [
+                id,
+                g?.members?.some((m) => m.id === u.id) ? { ...g, members: g.members.map((m) => (m.id === u.id ? { ...m, ...u, guest: u.guest } : m)) } : g,
+              ]),
+            ),
           };
         }),
       );
+      // A conta de convidado deixou de valer (um administrador tirou, o servidor parou de aceitar convidados ou venceu).
+      rt.on('guest:ended', ({ reason }) => {
+        if (!primary) return;
+        saveGuest(baseUrl, null);
+        get().teardown();
+        setToken(null);
+        set({ phase: 'auth', me: null });
+        ui()
+          .getState()
+          .notify(
+            reason === 'removed'
+              ? 'Um administrador tirou você do servidor.'
+              : reason === 'closed'
+                ? 'O servidor deixou de aceitar convidados.'
+                : 'Sua conta de convidado venceu.',
+            'info',
+          );
+      });
       rt.on('friend:update', ({ user, status, online, presence }) => {
         const prev = get().friends[user.id]?.status;
         set((s) => {
@@ -1064,6 +1227,32 @@ export function createConnStore({ key, kind, base, primary = false }) {
       rt.on('agent:mcp-done', ({ id } = {}) => primary && ui().setState((st) => ({ mcpAsks: (st.mcpAsks || []).filter((a) => a.id !== id) })));
       rt.on('agent:status', (d) => primary && ui().setState({ agentStatus: d.busy ? d.label || 'Pensando…' : null }));
       // o pedido terminou no servidor (ele roda em segundo plano): o balão busca a resposta
+      // Assistente nos canais de voz: um administrador ligou ou desligou (ou trocou a palavra) neste servidor.
+      rt.on('agent:voice', ({ guildId, enabled, text, word, auto, blocked } = {}) => {
+        if (!primary || !guildId) return;
+        const blockedMe = Array.isArray(blocked) && blocked.includes(get().me?.id);
+        set((st) => ({ voiceAgent: { ...st.voiceAgent, [guildId]: { available: true, ownerReady: true, ...st.voiceAgent[guildId], enabled: Boolean(enabled), text: Boolean(text), word, auto: Boolean(auto), blockedMe } } }));
+        // a lista com os nomes (para quem administra) vem pela rota
+        if (get().voiceAgent[guildId]?.admin) api.get(`/api/agent/voice/guilds/${guildId}`).then((d) => set((st) => ({ voiceAgent: { ...st.voiceAgent, [guildId]: d } }))).catch(() => {});
+        syncCallAgent();
+      });
+      // O dono do servidor pausou (ou voltou) o assistente para todos da chamada.
+      rt.on('agent:voice-pause', ({ channelId, paused, by } = {}) => {
+        if (!primary || get().voice?.channelId !== channelId) return;
+        set({ callAgentPaused: paused ? { by } : null, callAgentFloor: null });
+        callListener?.ctl.setPaused(Boolean(paused));
+      });
+      // Alguém da chamada falou com o assistente: o que pediu, e a resposta falada para todos (menos quem ensurdeceu).
+      rt.on('agent:voice-call', ({ channelId, by, state, ask, text, id } = {}) => {
+        if (!primary || get().voice?.channelId !== channelId) return;
+        // a vez de quem disse a palavra (o assistente ouve só essa pessoa até ela terminar o pedido)
+        if (state === 'floor' || state === 'free') return set({ callAgentFloor: state === 'floor' ? { by } : null });
+        set({ callAgentLast: { by, state, ask, text, at: Date.now() }, callAgentFloor: null });
+        // todos da chamada ouvem a resposta, menos quem ensurdeceu ou pausou o assistente para si
+        if (state !== 'speak' || !id || ui().getState().selfDeafened || prefs().voiceAgentOff) return;
+        const p = prefs();
+        playSpeech(`${baseUrl}/api/agent/voice/speech/${encodeURIComponent(id)}`, { token, volume: p.agentVoiceVolume ?? 1 });
+      });
       rt.on('agent:done', () => primary && ui().setState((st) => ({ agentDone: (st.agentDone || 0) + 1 })));
       rt.on('agent:action', (a) => {
         if (primary && a?.type === 'appearance' && a.patch) ui().getState().setAppearance(a.patch);
@@ -1273,6 +1462,7 @@ export function createConnStore({ key, kind, base, primary = false }) {
         allowed = false;
       }
       set({ agentAllowed: allowed });
+      syncCallAgent();
       if (isTauri && kind === 'server') syncMcp(mcp);
       if (!allowed && ui().getState().agentOpen) ui().setState({ agentOpen: false });
     },
@@ -2103,11 +2293,13 @@ export function createConnStore({ key, kind, base, primary = false }) {
           if (!snap.channelId) {
             voiceClient = null;
             set({ voice: null });
+            syncCallAgent();
             syncShareDock(null);
             if (snap.error) notify(snap.error, 'info');
             return;
           }
           set({ voice: snap });
+          syncCallAgent();
           // Quem eu chamei entrou (ou não respondeu em 1 minuto): sai da lista de "chamando".
           const invites = get().callInvites;
           if (invites.length) {
@@ -2164,7 +2356,9 @@ export function createConnStore({ key, kind, base, primary = false }) {
       stopSoundboard();
       voiceClient?.leave();
       voiceClient = null;
-      set({ voice: null, callInvites: [] });
+      set({ voice: null, callInvites: [], callAgentLast: null, callAgentFloor: null, callAgentPaused: null });
+      syncCallAgent();
+      stopSpeech();
       const view = ui().getState().view;
       if (primary && view?.type === 'voice' && view.channelId === ch) get().selectGuild(get().currentGuildId);
       // A tela da chamada de uma conversa que não é minha acaba com ela.
@@ -2193,7 +2387,10 @@ export function createConnStore({ key, kind, base, primary = false }) {
     },
     toggleDeafen() {
       ui().setState({ selfDeafened: !ui().getState().selfDeafened });
-      if (ui().getState().selfDeafened) stopSoundboard();
+      if (ui().getState().selfDeafened) {
+        stopSoundboard();
+        stopSpeech();
+      }
       for (const c of connRegistry.values()) c.getState()._applyAudio();
     },
     _applyAudio() {
@@ -2408,6 +2605,29 @@ export function createConnStore({ key, kind, base, primary = false }) {
      * "esconder meu perfil de" só sai para quem fez login. */
     /** O cliente da API desta conexão (com o login): a tela do assistente chama as rotas dela. */
     api: () => api,
+    /** Muda as opções do assistente do servidor (administradores): `{ enabled, text, word, auto }`. */
+    async setGuildAgent(guildId, patch) {
+      try {
+        const d = await api.put(`/api/agent/voice/guilds/${guildId}`, patch);
+        set((st) => ({ voiceAgent: { ...st.voiceAgent, [guildId]: d } }));
+        return d;
+      } catch (e) {
+        notify(e.message);
+        return null;
+      }
+    },
+    /** O dono do servidor pausa (ou volta) o assistente para todos da chamada. */
+    async pauseCallAgentForAll(paused) {
+      const ch = get().voice?.channelId;
+      if (!ch) return;
+      try {
+        await api.put(`/api/agent/voice/channels/${ch}/pause`, { paused });
+      } catch (e) {
+        notify(e.message);
+      }
+    },
+    /** Endereço e login desta conexão (o assistente por voz abre a escuta e busca as falas com eles). */
+    voiceLink: () => ({ base: baseUrl, token }),
     withToken: (url) => (token && url ? `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}` : url),
     /** "Esconder meu perfil de": quem está na lista não vê minha foto, mensagem pessoal nem banner. */
     listHidden: () => api.get('/api/me/hidden'),
@@ -2456,6 +2676,8 @@ export function createConnStore({ key, kind, base, primary = false }) {
     },
     deleteFile: (id) => api.del(`/api/files/${id}`),
     guildFiles: (guildId) => api.get(`/api/guilds/${guildId}/files`),
+    /** Um administrador tira um convidado do servidor (a conta temporária deixa de valer). */
+    removeGuest: (guildId, userId) => api.del(`/api/guilds/${guildId}/guests/${userId}`),
     /** Configuração do servidor (dono): nome e ícone. */
     async updateGuild(guildId, patch) {
       get().applyGuild(await api.patch(`/api/guilds/${guildId}`, patch));
@@ -2583,6 +2805,8 @@ const knownKey = (base) => `padospeak.knownProfiles:${base}`;
 
 /** Guarda nome e foto de quem entrou (só neste PC), e quem foi o último. */
 function rememberProfile(base, me) {
+  // a conta de convidado não entra com usuário e senha (fica em `padospeak.guest:`)
+  if (me.guest) return;
   const known = knownProfiles(base);
   // Trocou o @: some a entrada com o @ antigo.
   for (const [k, v] of Object.entries(known)) if (v?.id === me.id && k !== me.username.toLowerCase()) delete known[k];
@@ -2749,7 +2973,8 @@ export function dropConn(key) {
 /** O servidor de comunidade (e a interface). */
 /** O assistente está ligado no servidor (o dono liga no painel do administrador). */
 /** O assistente aparece para mim: ligado no app, e liberado para mim pelo dono (veja `loadAgentAccess`). */
-export const agentOn = (s) => s.config?.agent === true && Boolean(s.me) && s.agentAllowed === true;
+// o convidado (conta temporária pelo convite) não usa o assistente
+export const agentOn = (s) => s.config?.agent === true && Boolean(s.me) && !s.me.guest && s.agentAllowed === true;
 
 export const useStore = createConnStore({ key: 'server', kind: 'server', base: savedServerUrl(), primary: true });
 syncConnKeys();
@@ -2919,16 +3144,17 @@ export function permsOf(s, guildId) {
   const guild = s.guilds.find((g) => g.id === guildId);
   const owner = Boolean(guild && s.me && guild.ownerId === s.me.id);
   const bits = s.me ? memberBits(s, guildId, s.me.id) : 0;
-  return permFlags(owner, bits);
+  return permFlags(owner, bits, s.me?.guest);
 }
 
-const permFlags = (owner, bits) => {
+/** `guest`: a conta de convidado nunca convida ninguém (o servidor também recusa). */
+const permFlags = (owner, bits, guest = false) => {
   const admin = owner || (bits & PERM.ADMIN) !== 0;
   const has = (b) => admin || (bits & b) !== 0;
   return {
     owner,
     admin,
-    invite: has(PERM.INVITE),
+    invite: !guest && has(PERM.INVITE),
     channels: has(PERM.CHANNELS),
     mute: has(PERM.MUTE),
     disconnect: has(PERM.DISCONNECT),
@@ -2967,7 +3193,8 @@ export function fileLimits(config, dm) {
 export function usePerms(useC, guildId) {
   const owner = useC((s) => Boolean(s.me && s.guilds.find((g) => g.id === guildId)?.ownerId === s.me.id));
   const bits = useC((s) => (s.me ? memberBits(s, guildId, s.me.id) : 0));
-  return permFlags(owner, bits);
+  const guest = useC((s) => Boolean(s.me?.guest));
+  return permFlags(owner, bits, guest);
 }
 
 /** Separa a resposta de /api/guilds/{id} em dados do servidor e o resto (canais, membros, permissões). */

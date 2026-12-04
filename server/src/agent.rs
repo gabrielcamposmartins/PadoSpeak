@@ -183,7 +183,8 @@ pub async fn has_access_for(app: &App, me: &User) -> bool {
 
 /// `GET /api/agent/access`: o app pergunta se mostra o assistente para esta pessoa.
 async fn access(State(app): AppState, AuthUser(me, _): AuthUser) -> ApiResult<Json<Value>> {
-    let allowed = has_access(&app, &me).await?;
+    // o convidado (conta temporária pelo convite, `crate::guests`) não usa o assistente
+    let allowed = !me.guest && has_access(&app, &me).await?;
     // `mcp`: o app do Windows deixa os outros programas do computador usarem o assistente (veja `agent_mcp`)
     Ok(Json(json!({ "allowed": allowed, "mcp": allowed && mcp_on(&app, &me.id).await })))
 }
@@ -1280,6 +1281,8 @@ async fn visible(app: &App, user: &User) -> ApiResult<Value> {
         "error": error,
         "auto": auto_mode(app, &user.id).await,
         "full": turns.len() as i64 >= MAX_TURNS,
+        // falar com o assistente na janela (o servidor de modelos de voz está ao alcance; veja `crate::voice_agent`)
+        "voice": crate::voice_models::route(app).is_some(),
     }))
 }
 
@@ -1460,6 +1463,318 @@ async fn confirm(State(app): AppState, AuthUser(me, token): AuthUser, Json(body)
     .await
 }
 
+// ---------- Por voz (veja `crate::voice_agent`) ----------
+
+/// Onde a pessoa está quando fala com o assistente (o mesmo que o app manda junto de cada pedido escrito).
+#[derive(Default, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VoiceAsk {
+    pub local_time: String,
+    pub tz_offset: i64,
+    pub guild_id: Option<String>,
+    pub channel_id: Option<String>,
+    /// text, voice, dm, friends, call, home
+    pub page: String,
+}
+
+/// A resposta de um pedido falado: o texto para falar e se o assistente parou esperando a pessoa confirmar.
+pub struct VoiceReply {
+    pub text: String,
+    pub needs_confirm: bool,
+}
+
+/// Um pedido falado (a fala já transcrita): entra na mesma conversa da janela do assistente, com o acesso de
+/// quem falou, e espera a resposta (para ela virar voz). `call`: o nome do canal de voz, quando a resposta vai
+/// ser falada para todos da chamada.
+pub async fn ask_by_voice(app: &Arc<App>, me: &User, token: &str, text: &str, at: &VoiceAsk, call: Option<&str>) -> Result<VoiceReply, String> {
+    if me.guest || !has_access_for(app, me).await {
+        return Err("Você não tem acesso ao assistente.".into());
+    }
+    let text = text.trim().chars().take(MAX_TEXT).collect::<String>();
+    if text.is_empty() {
+        return Err("Não entendi o pedido.".into());
+    }
+    let using = resolve(app, me).await.map_err(|e| e.1)?.ok_or("O assistente ainda não foi configurado.")?;
+    let guard = take_busy(&me.id).map_err(|e| e.1)?;
+    let turns = load_turns(app, &me.id).await.map_err(|e| e.1)?;
+    if turns.len() as i64 >= MAX_TURNS {
+        return Err("Esta conversa ficou longa demais: comece uma nova na janela do assistente.".into());
+    }
+    let body = SendBody {
+        text: text.clone(),
+        local_time: at.local_time.clone(),
+        tz_offset: at.tz_offset,
+        guild_id: safe_id(at.guild_id.as_deref()).map(str::to_string),
+        channel_id: safe_id(at.channel_id.as_deref()).map(str::to_string),
+        page: Page { kind: at.page.chars().take(20).collect() },
+        call_quality: None,
+    };
+    RECENT.lock().unwrap().get_or_insert_with(HashMap::new).insert(me.id.clone(), Recent { at: crate::now_ms(), tz: body.tz_offset.clamp(-14 * 60, 14 * 60), quality: None });
+    let mut content = Vec::new();
+    for c in pending_calls(&turns) {
+        content.push(tool_result(&c["id"], Err("A pessoa não confirmou esta ação e fez outro pedido; ela não foi feita.".into())));
+    }
+    content.push(json!({ "type": "text", "text": context_block(app, me, token, &body).await }));
+    let place = match call {
+        Some(name) => format!("no canal de voz \"{}\", e a resposta vai ser falada para todos da chamada", crate::models::plain_text(name)),
+        None => "na janela do assistente, e a resposta vai ser falada para ela".to_string(),
+    };
+    content.push(json!({ "type": "text", "text": format!(
+        "<voz>A pessoa falou este pedido por voz, {place}. Responda curto e natural, para ser ouvido: até três frases, sem \
+         markdown, listas, tabelas, links ou emojis (números e horários por extenso quando ajudar). A transcrição automática \
+         pode ter erros: entenda pelo sentido. Se algo der errado, não leia mensagens de erro nem detalhes técnicos: diga só          que não conseguiu e, se ajudar, o que dá para tentar.</voz>"
+    ) }));
+    content.push(json!({ "type": "text", "text": text }));
+    save_turn(app, &me.id, "user", &Value::Array(content)).await.map_err(|e| e.1)?;
+    set_error(&me.id, None);
+    status(app, me, "Pensando…");
+    let outcome = run(app, me, token, &using).await;
+    drop(guard);
+    set_error(&me.id, outcome.clone().err());
+    app.hub.to_user(&me.id, "agent:status", json!({ "busy": false }));
+    app.hub.to_user(&me.id, "agent:done", json!({}));
+    outcome?;
+    let turns = load_turns(app, &me.id).await.map_err(|e| e.1)?;
+    let needs_confirm = !pending_calls(&turns).is_empty();
+    let text = turns.iter().rev().find(|t| t.role == "assistant").map(|t| answer_text(&t.content).0).unwrap_or_default();
+    Ok(VoiceReply { text, needs_confirm })
+}
+
+// ---------- O assistente do servidor (canais de voz e @assistente; veja `crate::voice_agent`) ----------
+
+/// Onde o assistente do servidor foi chamado.
+pub struct ServerAsk {
+    pub guild_id: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    /// Num canal de voz (a resposta vai ser falada); senão, num canal de texto com @assistente.
+    pub voice: bool,
+    pub at: VoiceAsk,
+    /// O pedido (a fala transcrita ou a mensagem, sem o @assistente).
+    pub text: String,
+}
+
+/// Conversa curta de cada canal com o assistente do servidor (para "sim, pode apagar" e perguntas seguidas): só os
+/// textos, por pouco tempo, na memória.
+static SERVER_MEMORY: Mutex<Option<HashMap<String, (i64, Vec<Value>)>>> = Mutex::new(None);
+const SERVER_MEMORY_MS: i64 = 15 * 60 * 1000;
+const SERVER_MEMORY_LEN: usize = 12;
+/// Canais com um pedido ao assistente do servidor em andamento (um por vez em cada canal).
+static SERVER_BUSY: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+struct ServerBusy(String);
+impl Drop for ServerBusy {
+    fn drop(&mut self) {
+        if let Some(b) = SERVER_BUSY.lock().unwrap().as_mut() {
+            b.remove(&self.0);
+        }
+    }
+}
+
+/// O dono de um servidor.
+pub async fn server_owner(app: &App, guild_id: &str) -> Option<User> {
+    let sql = format!("SELECT {USER_COLS} FROM users u JOIN guilds g ON g.owner_id = u.id WHERE g.id = ?1");
+    app.db.query_one(&sql, [guild_id], user_from_row).await.ok().flatten()
+}
+
+/// De quem é o assistente do servidor agora: o do dono, se ele tem o assistente liberado e com chave; senão, o do
+/// administrador que ligou o assistente do servidor (se ele continua administrador e tem o assistente). Devolve quem
+/// empresta e a chave dele.
+pub async fn server_ready(app: &App, guild_id: &str) -> Result<(User, Resolved), String> {
+    let owner = server_owner(app, guild_id).await.ok_or("servidor não encontrado")?;
+    let ready = |u: User| async move {
+        if u.guest || !has_access_for(app, &u).await {
+            return None;
+        }
+        let using = resolve(app, &u).await.ok().flatten()?;
+        Some((u, using))
+    };
+    if let Some(r) = ready(owner).await {
+        return Ok(r);
+    }
+    let keeper = crate::voice_agent::guild_settings(app, guild_id).await.keeper;
+    if let Some(id) = keeper {
+        let admin = crate::api::member_perms(app, guild_id, &id).await.ok().flatten().is_some_and(|p| crate::api::perm::has(p, crate::api::perm::ADMIN));
+        let sql = format!("SELECT {USER_COLS} FROM users u WHERE u.id = ?1");
+        if let Some(u) = app.db.query_one(&sql, [id.as_str()], user_from_row).await.ok().flatten().filter(|_| admin) {
+            if let Some(r) = ready(u).await {
+                return Ok(r);
+            }
+        }
+    }
+    Err("nem o dono do servidor nem o administrador que ligou o assistente têm o assistente configurado".into())
+}
+
+/// Um pedido ao assistente do servidor: usa o assistente do dono (a chave, o modelo e o gasto são dele), mas age com
+/// o acesso de quem chamou, que pode nem ter o assistente. Não há cartão de confirmação: o que não tem volta ele
+/// pergunta antes, e a mesma pessoa confirma no pedido seguinte (a conversa curta do canal guarda o contexto).
+pub async fn ask_as_server(app: &Arc<App>, requester: &User, ask: &ServerAsk) -> Result<String, String> {
+    let (owner, using) = server_ready(app, &ask.guild_id).await?;
+    // um pedido por vez em cada canal: o seguinte espera a vez (até 2 min)
+    let mut waited = 0;
+    let _busy = loop {
+        if SERVER_BUSY.lock().unwrap().get_or_insert_with(HashSet::new).insert(ask.channel_id.clone()) {
+            break ServerBusy(ask.channel_id.clone());
+        }
+        waited += 1;
+        if waited > 240 {
+            return Err("o assistente ficou ocupado demais com outro pedido neste canal".into());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    with_session(app, requester, |token| async move { server_loop(app, requester, &owner, &token, &using, ask).await }).await
+}
+
+async fn server_loop(app: &Arc<App>, me: &User, owner: &User, token: &str, using: &Resolved, ask: &ServerAsk) -> Result<String, String> {
+    let mut ctx = Ctx::load(app, me).await;
+    ctx.auto = true;
+    let mut tools: Vec<Value> = tool_defs(&ctx).into_iter().filter(|t| !NOT_SCHEDULABLE.contains(&t.name)).map(|t| t.wire()).collect();
+    let mut web = web_search_tool(using);
+    let mut own_web = None;
+    match &web {
+        Some(w) => tools.push(w.clone()),
+        None => own_web = own_search(app, &owner.id, &mut tools).await,
+    }
+    let body = SendBody {
+        text: String::new(),
+        local_time: ask.at.local_time.clone(),
+        tz_offset: if ask.at.local_time.is_empty() { -180 } else { ask.at.tz_offset },
+        guild_id: Some(ask.guild_id.clone()),
+        channel_id: Some(ask.channel_id.clone()),
+        page: Page { kind: if ask.voice { "voice".into() } else { "text".into() } },
+        call_quality: None,
+    };
+    let who = crate::models::plain_text(&me.display_name);
+    let place = if ask.voice {
+        format!(
+            "no canal de voz \"{}\", e a resposta vai ser falada para todos da chamada. Seja objetivo: uma ou duas frases \
+             curtas, direto ao ponto, sem introdução, sem repetir o pedido e sem perguntar de volta o que não for preciso; \
+             sem markdown, listas, links ou emojis",
+            crate::models::plain_text(&ask.channel_name)
+        )
+    } else {
+        format!(
+            "no canal de texto #{} com @assistente, e a resposta vai como mensagem no canal. Responda curto (pode usar \
+             markdown simples)",
+            crate::models::plain_text(&ask.channel_name)
+        )
+    };
+    // o modo automático do assistente do servidor é do servidor (o dono e os administradores ligam); as permissões
+    // continuam as de quem pediu
+    let auto = crate::voice_agent::guild_settings(app, &ask.guild_id).await.auto;
+    let confirm = if auto {
+        format!(
+            "Modo automático ligado: faça as ações pedidas direto, sem pedir confirmação (só pergunte se o pedido for \
+             ambíguo, por exemplo qual mensagem ou qual canal). O que {who} não pode fazer, as ferramentas recusam."
+        )
+    } else {
+        format!(
+            "Não há cartão de confirmação: antes de mandar mensagens ou avisos em nome de {who}, apagar, editar mensagens, \
+             mudar o servidor, canais, permissões ou cargos, ou sair de um servidor, diga o que vai fazer e pergunte; só faça \
+             quando {who} confirmar no pedido seguinte."
+        )
+    };
+    let note = format!(
+        "<servidor>Você é o assistente deste servidor (o de {}, que empresta a chave), chamado por {who} {place}. Você age com as permissões \
+         de {who}, não com as do dono. {confirm} Se algo der errado, não leia mensagens de erro nem detalhes técnicos: diga \
+         só que não conseguiu e, se ajudar, o que dá para tentar.</servidor>",
+        crate::models::plain_text(&owner.display_name)
+    );
+    // a conversa curta do canal (só os textos), e o pedido de agora
+    let key = format!("{}:{}", ask.guild_id, ask.channel_id);
+    let now = crate::now_ms();
+    let mut messages: Vec<Value> = {
+        let mut mem = SERVER_MEMORY.lock().unwrap();
+        let mem = mem.get_or_insert_with(HashMap::new);
+        mem.retain(|_, (at, _)| now - *at < SERVER_MEMORY_MS);
+        mem.get(&key).map(|(_, m)| m.clone()).unwrap_or_default()
+    };
+    let asked: String = ask.text.trim().chars().take(MAX_TEXT).collect();
+    messages.push(json!({ "role": "user", "content": [
+        { "type": "text", "text": context_block_auto(app, me, token, &body, auto).await },
+        { "type": "text", "text": note },
+        { "type": "text", "text": format!("{who}: {asked}") },
+    ] }));
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(300)).build().map_err(|e| e.to_string())?;
+    let mut pauses = 0;
+    let mut said = String::new();
+    let mut done = false;
+    for _ in 0..MAX_STEPS {
+        let mut req = json!({
+            "model": using.model,
+            "max_tokens": 8000,
+            "system": system_for(ctx.app_admin),
+            "tools": tools,
+            "messages": messages,
+            "thinking": { "type": "adaptive" },
+            "output_config": { "effort": if ask.voice { "low" } else { "medium" } },
+            "fallbacks": "default",
+        });
+        let res = match llm::call(&http, using, &req).await {
+            Ok(v) => v,
+            Err(f) if web.is_some() && f.status == 400 && f.detail.to_lowercase().contains("web_search") => {
+                WEB_REFUSED.lock().unwrap().get_or_insert_with(HashSet::new).insert(hint(&using.key));
+                web = None;
+                tools.retain(|t| t["name"] != "web_search");
+                own_web = own_search(app, &owner.id, &mut tools).await;
+                req["tools"] = json!(tools);
+                llm::call(&http, using, &req).await.map_err(|f| f.message)?
+            }
+            Err(f) => return Err(f.message),
+        };
+        record_usage(app, &owner.id, using.own, &res).await;
+        let stop = res["stop_reason"].as_str().unwrap_or_default().to_string();
+        let content = res.get("content").cloned().unwrap_or_else(|| json!([]));
+        if stop == "refusal" {
+            return Err("o assistente não pode ajudar com esse pedido".into());
+        }
+        let (t, _) = answer_text(&content);
+        if !t.is_empty() {
+            said = t;
+        }
+        messages.push(json!({ "role": "assistant", "content": content }));
+        if stop == "pause_turn" {
+            pauses += 1;
+            if pauses > MAX_PAUSES {
+                return Err("a pesquisa demorou demais".into());
+            }
+            continue;
+        }
+        if stop != "tool_use" {
+            done = true;
+            break;
+        }
+        let mut results = Vec::new();
+        for b in blocks(&content).filter(|b| b["type"] == "tool_use") {
+            let name = b["name"].as_str().unwrap_or_default();
+            let r = if NOT_SCHEDULABLE.contains(&name) {
+                Err("Agendamentos não rodam pelo assistente do servidor: a pessoa precisa usar o próprio assistente.".to_string())
+            } else {
+                run_tool(app, me, token, &ctx, using.own, &mut own_web, name, &b["input"]).await
+            };
+            results.push(tool_result(&b["id"], r));
+        }
+        messages.push(json!({ "role": "user", "content": results }));
+    }
+    if !done {
+        return Err("o assistente parou depois de muitos passos seguidos".into());
+    }
+    // guarda só os textos (sem as ferramentas, que cada provedor guarda de um jeito)
+    {
+        let mut mem = SERVER_MEMORY.lock().unwrap();
+        let mem = mem.get_or_insert_with(HashMap::new);
+        let entry = mem.entry(key).or_insert_with(|| (now, Vec::new()));
+        entry.0 = crate::now_ms();
+        entry.1.push(json!({ "role": "user", "content": [{ "type": "text", "text": format!("{who}: {asked}") }] }));
+        entry.1.push(json!({ "role": "assistant", "content": [{ "type": "text", "text": if said.is_empty() { "Pronto.".to_string() } else { said.clone() } }] }));
+        let n = entry.1.len();
+        if n > SERVER_MEMORY_LEN {
+            entry.1.drain(..n - SERVER_MEMORY_LEN);
+        }
+    }
+    Ok(said)
+}
+
 fn not_configured() -> ApiError {
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "O assistente ainda não foi configurado: o dono do app precisa pôr a chave da API no painel do administrador")
 }
@@ -1472,6 +1787,11 @@ fn status(app: &App, me: &User, label: &str) {
 /// Quem pede e onde: vai junto de cada mensagem (e não no prompt do sistema, que fica igual para todos e cabe
 /// no cache da API).
 async fn context_block(app: &App, me: &User, token: &str, body: &SendBody) -> String {
+    context_block_auto(app, me, token, body, auto_mode(app, &me.id).await).await
+}
+
+/// Como `context_block`, com o modo automático dado (no assistente do servidor vale o do dono, não o de quem pede).
+async fn context_block_auto(app: &App, me: &User, token: &str, body: &SendBody, auto: bool) -> String {
     let owner = me.username.to_lowercase() == crate::admin::owner_username();
     let admin = crate::admin::can_view(app, me).await;
     let role = if owner {
@@ -1485,7 +1805,7 @@ async fn context_block(app: &App, me: &User, token: &str, body: &SendBody) -> St
     let place = page_context(app, me, token, body).await;
     let local = if body.local_time.trim().is_empty() { "desconhecida".to_string() } else { body.local_time.trim().chars().take(80).collect() };
     // Sem o cartão de confirmação, o assistente pergunta no texto antes do que não tem volta.
-    let auto = if auto_mode(app, &me.id).await {
+    let auto = if auto {
         "\nModo automático ligado: as ações rodam na hora, sem o cartão de confirmação. Antes de apagar um servidor, um canal \
          ou mensagens, ou de tirar alguém, confira no texto se é isso mesmo (a não ser que a pessoa já tenha pedido com clareza)."
     } else {
@@ -2056,6 +2376,7 @@ pub(crate) fn needs_confirm(name: &str) -> bool {
             | "create_role"
             | "update_role"
             | "delete_role"
+            | "edit_message"
             | "delete_message"
             | "delete_channel"
             | "delete_server"
@@ -2227,6 +2548,11 @@ pub(crate) fn tool_defs(ctx: &Ctx) -> Vec<Tool> {
                 }),
                 &["channel_id"],
             ),
+        },
+        Tool {
+            name: "edit_message",
+            desc: "Troca o texto de uma mensagem (de um canal ou de uma conversa direta): as da pessoa, inclusive as que você                    mandou por ela; num servidor, quem administra também edita as dos outros. A mensagem fica marcada como                    editada. Leia a mensagem antes (o id vem das ferramentas de leitura) e mande o texto novo inteiro. A pessoa                    confirma antes.",
+            schema: obj(json!({ "message_id": { "type": "string" }, "content": { "type": "string", "description": "O texto novo, inteiro" } }), &["message_id", "content"]),
         },
         Tool {
             name: "delete_message",
@@ -2730,6 +3056,11 @@ pub(crate) async fn execute(app: &Arc<App>, me: &User, token: &str, ctx: &Ctx, n
             let m = if input["pinned"].as_bool() == Some(false) { Method::DELETE } else { Method::PUT };
             call(app, token, m, &format!("/api/messages/{id}/pin"), None).await
         }
+        "edit_message" => {
+            let id = id_of(input, "message_id")?;
+            let content = need(input, "content")?;
+            ws_result(app.hub.act_as(app, me, "message:edit", json!({ "messageId": id, "content": content })).await)
+        }
         "delete_message" => {
             let id = id_of(input, "message_id")?;
             ws_result(app.hub.act_as(app, me, "message:delete", json!({ "messageId": id })).await)
@@ -3144,7 +3475,7 @@ async fn name_of(app: &App, table: &str, id: &str) -> Option<String> {
 const NOT_SCHEDULABLE: [&str; 5] = ["schedule_message", "schedule_action", "schedule_task", "cancel_scheduled", "list_scheduled"];
 /// Numa tarefa do assistente (que roda sozinha, sem a pessoa para confirmar), o que apaga, tira do servidor ou
 /// mexe em permissões não roda: isso vai como ação exata (`schedule_action`), que a pessoa confirmou como é.
-const NOT_IN_TASKS: [&str; 7] = ["delete_message", "delete_channel", "delete_server", "leave_server", "delete_file", "delete_role", "set_member_permissions"];
+const NOT_IN_TASKS: [&str; 8] = ["edit_message", "delete_message", "delete_channel", "delete_server", "leave_server", "delete_file", "delete_role", "set_member_permissions"];
 
 /// A repetição pedida (minutos), se esta pessoa pode repetir (veja `Ctx::can_repeat`).
 fn repeat_of(ctx: &Ctx, input: &Value) -> Result<Option<i64>, String> {
@@ -3433,6 +3764,10 @@ pub(crate) async fn describe(app: &App, name: &str, input: &Value) -> String {
         "list_pins" => format!("Ver as fixadas de {}", channel(s("channel_id")).await),
         "star_message" => (if input["starred"].as_bool() == Some(false) { "Tirar dos favoritos" } else { "Favoritar mensagem" }).into(),
         "list_starred" => "Ver os seus favoritos".into(),
+        "edit_message" => match message_preview(app, &s("message_id")).await {
+            Some(p) => format!("Editar a mensagem {p}"),
+            None => "Editar uma mensagem".into(),
+        },
         "delete_message" => match message_preview(app, &s("message_id")).await {
             Some(p) => format!("Apagar a mensagem {p}"),
             None => "Apagar uma mensagem".into(),
@@ -3501,6 +3836,8 @@ pub(crate) fn detail(name: &str, input: &Value) -> Value {
     let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     match name {
         "send_message" | "schedule_message" => json!(s("content")),
+        "edit_message" => json!(format!("Texto novo:
+{}", s("content"))),
         "schedule_task" => json!(s("instruction")),
         "schedule_action" => {
             let args = if input["input"].is_object() { input["input"].clone() } else { json!({}) };
@@ -3597,7 +3934,7 @@ mod tests {
 
     #[test]
     fn confirma_o_que_fala_pelos_outros() {
-        for t in ["send_message", "send_notification", "update_server", "update_channel", "set_member_permissions", "delete_message", "delete_server", "delete_channel", "delete_file", "leave_server"] {
+        for t in ["send_message", "send_notification", "update_server", "update_channel", "set_member_permissions", "edit_message", "delete_message", "delete_server", "delete_channel", "delete_file", "leave_server"] {
             assert!(needs_confirm(t));
         }
         for t in ["get_me", "create_channel", "search_messages", "pin_message", "list_files"] {
