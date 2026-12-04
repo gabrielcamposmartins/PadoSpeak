@@ -1,5 +1,14 @@
 <!-- Notas de atualização mostradas no app (botão "!" no Início). A versão mais nova fica no topo. -->
 
+## 1.20.0 — 04/12/2026
+
+### Novidades
+- **Convidados pelo convite**: na janela de convite, os administradores do servidor podem deixar quem não tem conta entrar só com o nome. O convidado fica no servidor do convite, conversa nos canais e no privado com quem está nele, aparece na lista de membros enquanto está online e pode criar uma conta de verdade quando quiser, sem perder as conversas. A conta de convidado fica guardada no aparelho para voltar depois.
+- **Entrada mais rápida**: quem abre um convite sem conta já cai na aba “Sem conta”, com a escolha do tema e da sua cor favorita. Quem já entrou antes neste aparelho continua indo direto para “Entrar”.
+
+### Correções
+- **Chamadas**: quando a conexão de alguém se refaz (trocar de rede, voltar ao app), a pessoa continua na chamada, e a chamada privada não acaba mais para as duas.
+
 ## 1.19.1 — 19/11/2026
 
 ### Novidades
