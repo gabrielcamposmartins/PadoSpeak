@@ -1,5 +1,10 @@
 <!-- Notas de atualização mostradas no app (botão "!" no Início). A versão mais nova fica no topo. -->
 
+## 1.21.0 — 05/12/2026
+
+### Novidades
+- **Buscar música pelo nome**: na aba Música, digite o nome da música (não precisa mais do link) e, quando parar de digitar, escolha entre os resultados do YouTube e do Spotify, com capa, artista e duração. Enter põe o primeiro na fila; colar um link continua funcionando como antes.
+
 ## 1.20.0 — 04/12/2026
 
 ### Novidades
