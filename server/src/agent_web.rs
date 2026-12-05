@@ -64,10 +64,10 @@ pub const ENGINES: &[Engine] = &[
     Engine { id: "serper", name: "Serper (Google)", keyed: true, console: "https://serper.dev", note: "" },
     Engine {
         id: SEARXNG,
-        name: "SearXNG (endereço próprio)",
+        name: "SearXNG (sem chave)",
         keyed: false,
         console: "",
-        note: "O endereço de uma instância sua, com o formato JSON ligado (search.formats: json).",
+        note: "Grátis e sem chave: junta os resultados de vários buscadores (Google, Bing, DuckDuckGo, Brave…), então quando um recusa os outros respondem. Deixe o endereço vazio para usar o SearXNG do nó de mídia (o do computador de casa, em http://127.0.0.1:8888 nele), ou ponha o endereço de uma instância sua com o formato JSON ligado (search.formats: json).",
     },
     Engine { id: OFF, name: "Desligada", keyed: false, console: "", note: "" },
 ];
@@ -152,7 +152,7 @@ impl Config {
             None => false,
             Some(e) if e.id == OFF => false,
             Some(e) if e.keyed => !self.key.is_empty(),
-            Some(e) if e.id == SEARXNG => !self.base.is_empty(),
+            Some(e) if e.id == SEARXNG => !self.base.is_empty() || self.relay.is_some(),
             Some(e) if e.id == DUCKDUCKGO && (self.relay.is_some() || self.device.as_ref().is_some_and(|d| d.hub.search_conn(&d.user_id).is_some())) => true,
             Some(_) => !blocked(&self.engine),
         }
@@ -371,22 +371,43 @@ pub async fn search(cfg: &Config, q: &str) -> Result<Vec<Value>, String> {
             arr(&v, "organic").iter().map(|x| hit(s(x, "title"), s(x, "link"), s(x, "snippet"))).collect()
         }
         SEARXNG => {
-            let r = http
-                .get(with_params(&format!("{}/search", cfg.base.trim_end_matches('/')), &[("q", q), ("format", "json")])?)
-                .send()
-                .await
-                .map_err(net)?;
-            if r.status().as_u16() == 403 {
-                return Err("O SearXNG recusou o formato JSON: ligue `json` em search.formats no settings.yml dele.".into());
+            if cfg.base.is_empty() {
+                // sem endereço: o SearXNG do nó de mídia (o servidor na nuvem não alcança a rede de casa)
+                let r = cfg.relay.as_ref().ok_or("A pesquisa pelo SearXNG precisa de um endereço ou de um nó de mídia ligado")?;
+                let v = r
+                    .registry
+                    .request_for(&r.node, "web.search", json!({ "q": q, "engine": SEARXNG }), Duration::from_secs(25))
+                    .await
+                    .map_err(|e| format!("O nó de mídia não respondeu à pesquisa: {e}"))?;
+                if let Some(e) = v["error"].as_str() {
+                    return Err(e.to_string());
+                }
+                return Ok(arr(&v, "results").into_iter().take(RESULTS).collect());
             }
-            if !r.status().is_success() {
-                return Err(fail(r.status()));
-            }
-            let v = json_of(r).await?;
-            arr(&v, "results").iter().map(|x| hit(s(x, "title"), s(x, "url"), s(x, "content"))).collect()
+            searxng(&cfg.base, q).await?
         }
         _ => return Err("A pesquisa na internet está desligada".into()),
     };
+    Ok(hits.into_iter().filter(|h| h["url"].as_str().is_some_and(|u| u.starts_with("http"))).take(RESULTS).collect())
+}
+
+/// Pesquisa num SearXNG (`base`: o endereço dele; aqui ou, pelo `web.search`, no nó de mídia).
+pub async fn searxng(base: &str, q: &str) -> Result<Vec<Value>, String> {
+    let http = client(20)?;
+    let r = http
+        .get(with_params(&format!("{}/search", base.trim_end_matches('/')), &[("q", q), ("format", "json"), ("language", "pt-BR")])?)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("Não deu para falar com o SearXNG: {}", if e.is_timeout() { "demorou demais".into() } else { e.to_string() }))?;
+    match r.status().as_u16() {
+        403 => return Err("O SearXNG recusou o formato JSON: ligue `json` em search.formats no settings.yml dele.".into()),
+        429 => return Err("O SearXNG limitou as pesquisas agora (o limitador dele está ligado). Tente daqui a pouco.".into()),
+        s if !(200..300).contains(&s) => return Err(format!("O SearXNG respondeu com erro {s}.")),
+        _ => {}
+    }
+    let v: Value = r.json().await.map_err(|_| "O SearXNG mandou uma resposta que não deu para ler.".to_string())?;
+    let hits: Vec<Value> = v["results"].as_array().into_iter().flatten().map(|x| hit(s(x, "title"), s(x, "url"), s(x, "content"))).collect();
     Ok(hits.into_iter().filter(|h| h["url"].as_str().is_some_and(|u| u.starts_with("http"))).take(RESULTS).collect())
 }
 
@@ -921,6 +942,20 @@ mod tests {
         let long = "palavra ".repeat(80);
         let (_, _, only) = html_to_text(&format!("<body><p>rodapé de fora</p><article><p>{long}</p></article></body>"));
         assert!(!only.contains("rodapé") && only.starts_with("palavra"));
+    }
+
+    /// Contra um SearXNG de verdade nesta máquina (`cargo test -- --ignored searxng_desta_maquina`).
+    #[tokio::test]
+    #[ignore]
+    async fn searxng_desta_maquina() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let base = std::env::var("SEARXNG_URL").unwrap_or_else(|_| "http://127.0.0.1:8888".into());
+        let hits = searxng(&base, "documentação do axum rust").await.expect("o SearXNG respondeu");
+        assert!(!hits.is_empty(), "sem resultados");
+        for h in &hits {
+            assert!(h["url"].as_str().is_some_and(|u| u.starts_with("http")) && !h["title"].as_str().unwrap_or_default().is_empty());
+        }
+        println!("{} resultados; o primeiro: {} {}", hits.len(), hits[0]["title"], hits[0]["url"]);
     }
 
     #[test]

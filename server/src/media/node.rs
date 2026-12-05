@@ -52,6 +52,9 @@ pub struct NodeConfig {
     /// Onde estão o ASR e o TTS (`VOICE_ASR_URL`, `VOICE_TTS_URL`; padrão: nesta máquina, 8770 e 8775).
     pub voice_asr: String,
     pub voice_tts: String,
+    /// Um SearXNG desta máquina para a pesquisa do assistente (`SEARXNG_URL`; padrão: http://127.0.0.1:8888, usado só
+    /// se responder). O servidor principal, na nuvem, não alcança a rede de casa: o nó faz a ponte.
+    pub searxng: String,
 }
 
 fn voice_url(key: &str, default: &str) -> String {
@@ -61,7 +64,7 @@ fn voice_url(key: &str, default: &str) -> String {
 impl NodeConfig {
     /// `MEDIA_JOIN` (código de pareamento, do Painel → Mídia), `SFU_UDP_PORT` (padrão 3479),
     /// `SFU_PUBLIC_IP`, `MEDIA_SFU=off`, `POT=off`, `MEDIA_MUSIC=off`, `MEDIA_SEARCH=off`, `MEDIA_VOICE=off`,
-    /// `VOICE_ASR_URL`, `VOICE_TTS_URL`.
+    /// `VOICE_ASR_URL`, `VOICE_TTS_URL`, `SEARXNG_URL`.
     pub fn from_env(data_dir: PathBuf) -> Result<Self, String> {
         let env = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let off = |k: &str| env(k).is_some_and(|v| matches!(v.to_lowercase().as_str(), "0" | "off" | "false" | "no"));
@@ -80,6 +83,7 @@ impl NodeConfig {
             voice: !off("MEDIA_VOICE"),
             voice_asr: voice_url("VOICE_ASR_URL", crate::voice_models::ASR_DEFAULT),
             voice_tts: voice_url("VOICE_TTS_URL", crate::voice_models::TTS_DEFAULT),
+            searxng: voice_url("SEARXNG_URL", SEARXNG_DEFAULT),
         })
     }
 
@@ -96,9 +100,13 @@ impl NodeConfig {
             voice: true,
             voice_asr: voice_url("VOICE_ASR_URL", crate::voice_models::ASR_DEFAULT),
             voice_tts: voice_url("VOICE_TTS_URL", crate::voice_models::TTS_DEFAULT),
+            searxng: voice_url("SEARXNG_URL", SEARXNG_DEFAULT),
         })
     }
 }
+
+/// Onde o nó procura um SearXNG nesta máquina, se `SEARXNG_URL` não disser outro.
+pub const SEARXNG_DEFAULT: &str = "http://127.0.0.1:8888";
 
 /// O que o nó está fazendo (o app do Windows mostra no Hostear).
 #[derive(Clone, Debug, Default, Serialize)]
@@ -478,10 +486,18 @@ impl Shared {
             "voice.status" if self.cfg.voice => crate::voice_models::probe(&self.cfg.voice_asr, &self.cfg.voice_tts).await,
             "music.resolve" if self.cfg.music => self.music.resolve(&d).await,
             "music.info" if self.cfg.music => self.music.info(&d).await,
+            "music.search" if self.cfg.music => self.music.search(&d).await,
             "web.search" if self.cfg.search => {
                 let q: String = d.get("q").and_then(Value::as_str).unwrap_or_default().trim().chars().take(300).collect();
                 if q.is_empty() {
                     return json!({ "error": "Pesquisa vazia" });
+                }
+                // `engine: "searxng"`: o SearXNG desta máquina (veja `NodeConfig::searxng`)
+                if d.get("engine").and_then(Value::as_str) == Some("searxng") {
+                    return match crate::agent_web::searxng(&self.cfg.searxng, &q).await {
+                        Ok(results) => json!({ "results": results }),
+                        Err(e) => json!({ "error": e }),
+                    };
                 }
                 match crate::agent_web::duckduckgo(&q).await {
                     Ok(results) => json!({ "results": results }),
@@ -593,6 +609,20 @@ impl NodeMusic {
 
     /// Os dados de um link do YouTube (título, canal, duração; numa lista, as faixas), lidos do IP daqui. Só
     /// aceita links do YouTube.
+    /// A busca de músicas do principal (`crate::music::search`), pelo yt-dlp e pela internet desta máquina.
+    async fn search(&self, d: &Value) -> Value {
+        let q = d.get("q").and_then(Value::as_str).unwrap_or_default();
+        let n = d.get("n").and_then(Value::as_u64).unwrap_or(12) as usize;
+        let tools = match self.tools().await {
+            Ok(t) => t,
+            Err(e) => return json!({ "error": e }),
+        };
+        match crate::music::resolve::youtube_search_json(&tools, q, n).await {
+            Ok(v) => json!({ "json": v }),
+            Err(e) => json!({ "error": e }),
+        }
+    }
+
     async fn info(&self, d: &Value) -> Value {
         use crate::music::resolve::Link;
         let url = d.get("url").and_then(Value::as_str).unwrap_or_default();

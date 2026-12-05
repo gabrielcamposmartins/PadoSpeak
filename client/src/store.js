@@ -21,7 +21,7 @@ import { NearbyProbe, deviceLabel } from './lib/nearby.js';
 import { voiceOn, musicOn, rolesOn } from './modules.js';
 import { GestureController } from './lib/gestures/controller.js';
 import { showFx, GESTURE_FX } from './lib/callfx.js';
-import { startListening, playSpeech, stopSpeech } from './lib/voiceAgent.js';
+import { startListening, playSpeech, stopSpeech, setSpeechVolume } from './lib/voiceAgent.js';
 
 /*
  * Conexões
@@ -343,9 +343,13 @@ export function createConnStore({ key, kind, base, primary = false }) {
         return setCallAgent({ state: 'listening', word: ev.word || store.getState().callAgent?.word, error: null });
       case 'partial':
         return setCallAgent({ partial: ev.text });
+      case 'live':
+        // tudo o que está sendo ouvido agora (o "ao vivo" de "O que o assistente ouviu")
+        return store.setState({ callAgentLive: { text: ev.text, at: Date.now() } });
       case 'armed':
         return setCallAgent({ state: 'armed', partial: null });
       case 'final':
+        store.setState({ callAgentLive: null });
         return setCallAgent({ partial: null, state: 'listening' });
       case 'busy':
         return notify('O assistente ainda está cuidando do seu pedido anterior.', 'info');
@@ -380,8 +384,14 @@ export function createConnStore({ key, kind, base, primary = false }) {
     }
     const g = gid && s.voiceAgent[gid];
     const mic = voiceClient?.mic;
-    // o assistente da chamada é o do dono do servidor: qualquer pessoa da chamada fala com ele (menos quem pausou para si)
-    const key = gid && g?.enabled && g?.available && g?.ownerReady && !g?.blockedMe && !prefs().voiceAgentOff && mic ? v.channelId : null;
+    // o assistente da chamada é o do dono do servidor: qualquer pessoa da chamada fala com ele (menos quem pausou para si);
+    // os sons por palavra falada também precisam da escuta (com os sons rápidos ligados no servidor)
+    // os gatilhos falados (cada evento confere as permissões de quem falou)
+    const sounds = g?.triggerCount > 0;
+    const ask = g?.enabled && g?.ownerReady && !g?.blockedMe;
+    // e "toque <música>" falado, para quem pode pôr músicas
+    const music = g?.musicVoice && s.config?.modules?.music !== false && permsOf(s, gid)?.musicAdd;
+    const key = gid && g?.available && (ask || sounds || music) && !prefs().voiceAgentOff && mic ? v.channelId : null;
     if (!key) {
       if (callListener) {
         callListener.ctl.stop();
@@ -594,6 +604,7 @@ export function createConnStore({ key, kind, base, primary = false }) {
       const next = { ...prefs(), ...patch };
       ui().setState({ prefs: next });
       savePrefs(next);
+      if ('agentVoiceVolume' in patch) setSpeechVolume(patch.agentVoiceVolume);
       if ('voiceAgentOff' in patch) {
         // pausar para mim: não manda a voz e para de ouvir as respostas na hora
         if (patch.voiceAgentOff) stopSpeech();
@@ -1228,10 +1239,26 @@ export function createConnStore({ key, kind, base, primary = false }) {
       rt.on('agent:status', (d) => primary && ui().setState({ agentStatus: d.busy ? d.label || 'Pensando…' : null }));
       // o pedido terminou no servidor (ele roda em segundo plano): o balão busca a resposta
       // Assistente nos canais de voz: um administrador ligou ou desligou (ou trocou a palavra) neste servidor.
-      rt.on('agent:voice', ({ guildId, enabled, text, word, auto, blocked } = {}) => {
+      rt.on('agent:voice', ({ guildId, enabled, text, word, auto, blocked, triggers, musicVoice } = {}) => {
         if (!primary || !guildId) return;
         const blockedMe = Array.isArray(blocked) && blocked.includes(get().me?.id);
-        set((st) => ({ voiceAgent: { ...st.voiceAgent, [guildId]: { available: true, ownerReady: true, ...st.voiceAgent[guildId], enabled: Boolean(enabled), text: Boolean(text), word, auto: Boolean(auto), blockedMe } } }));
+        set((st) => ({
+          voiceAgent: {
+            ...st.voiceAgent,
+            [guildId]: {
+              available: true,
+              ownerReady: true,
+              ...st.voiceAgent[guildId],
+              enabled: Boolean(enabled),
+              text: Boolean(text),
+              word,
+              auto: Boolean(auto),
+              blockedMe,
+              triggerCount: Number(triggers) || 0,
+              musicVoice: Boolean(musicVoice),
+            },
+          },
+        }));
         // a lista com os nomes (para quem administra) vem pela rota
         if (get().voiceAgent[guildId]?.admin) api.get(`/api/agent/voice/guilds/${guildId}`).then((d) => set((st) => ({ voiceAgent: { ...st.voiceAgent, [guildId]: d } }))).catch(() => {});
         syncCallAgent();
@@ -1309,6 +1336,22 @@ export function createConnStore({ key, kind, base, primary = false }) {
         const p = prefs();
         if (p.soundMutes?.[by.id]) return;
         showFx({ userId: by.id, kind, screen: !p.callFxOff });
+      });
+      // leitura nova em "O que o assistente ouviu" (só o aviso: quem está com a janela aberta recarrega)
+      rt.on('agent:heard', ({ guildId, userId } = {}) => {
+        if (guildId) set((s) => ({ heardTick: { guildId, userId, n: (s.heardTick?.n || 0) + 1 } }));
+      });
+      // conversa nova no registro do assistente do servidor (só o aviso: quem está com o registro aberto recarrega)
+      rt.on('agent:server-log', ({ guildId } = {}) => {
+        if (guildId) set((s) => ({ agentLogTick: { ...s.agentLogTick, [guildId]: (s.agentLogTick?.[guildId] || 0) + 1 } }));
+      });
+      // um gatilho falado que não deu certo (sem permissão, nada tocando…): só quem falou fica sabendo
+      rt.on('agent:trigger', ({ word, event, error } = {}) => {
+        if (error) notify(`“${word}” (${event}): ${error}`);
+      });
+      // o assistente favoritou (ou tirou) uma música
+      rt.on('music:favorites', ({ favorites } = {}) => {
+        if (Array.isArray(favorites)) set((s) => ({ musicLibrary: { ...s.musicLibrary, favorites } }));
       });
       rt.on('sound:play', ({ channelId, by, sound, at }) => {
         if (get().voice?.channelId !== channelId) return;
@@ -2541,6 +2584,15 @@ export function createConnStore({ key, kind, base, primary = false }) {
         set((s) => ({ musicAdding: s.musicAdding - 1 }));
         if (res.error) notify(res.error);
         else notify(res.added > 1 ? `${res.added} músicas adicionadas à fila` : `Na fila: ${res.title}`, 'info');
+      }
+    },
+
+    /** Busca uma música pelo nome (YouTube e Spotify, sem o assistente): `{ results, spotify }` ou `{ error }`. */
+    async searchMusic(q, lang = 'pt') {
+      try {
+        return await api.get(`/api/music/search?q=${encodeURIComponent(q)}&lang=${lang}`);
+      } catch (e) {
+        return { error: e.message, results: [] };
       }
     },
 

@@ -162,6 +162,38 @@ impl ChannelMusic {
         }
     }
 
+    /// Leva uma faixa da fila para a posição `pos` (0 = a próxima a tocar; além do fim, vai para o fim).
+    pub fn move_to(&mut self, track_id: &str, pos: usize) -> bool {
+        let Some(i) = self.queue.iter().position(|t| t.id == track_id) else { return false };
+        let Some(t) = self.queue.remove(i) else { return false };
+        let pos = pos.min(self.queue.len());
+        self.queue.insert(pos, t);
+        true
+    }
+
+    /// Embaralha a fila (a que está tocando continua). `seed`: qualquer número que mude a cada vez.
+    pub fn shuffle(&mut self, mut seed: u64) {
+        let n = self.queue.len();
+        for i in (1..n).rev() {
+            // xorshift: basta para misturar uma fila de músicas
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let j = (seed % (i as u64 + 1)) as usize;
+            self.queue.swap(i, j);
+        }
+    }
+
+    /// Uma faixa pelo id: a que toca, da fila ou das que já tocaram.
+    pub fn find(&self, track_id: &str) -> Option<&Track> {
+        self.current
+            .as_ref()
+            .map(|p| &p.track)
+            .filter(|t| t.id == track_id)
+            .or_else(|| self.queue.iter().find(|t| t.id == track_id))
+            .or_else(|| self.history.iter().find(|t| t.id == track_id))
+    }
+
     /// Quem pôs a faixa `track_id` (ou a que está tocando, sem `track_id`).
     pub fn added_by(&self, track_id: Option<&str>) -> Option<&str> {
         let current = self.current.as_ref().map(|p| &p.track);
@@ -544,6 +576,36 @@ impl MusicManager {
         }
     }
 
+    /// A busca no YouTube (`ytsearchN:`) pelo yt-dlp, em JSON: daqui ou, se o YouTube bloqueou este servidor (ou o
+    /// nó está no modo "sempre", ou falta memória para o yt-dlp), pelo nó de mídia (`music.search`).
+    pub async fn search_youtube(&self, q: &str, n: usize) -> Result<Value, String> {
+        let relay = self.music_relay().await.filter(|(m, _)| m.settings().music_relay != "off");
+        let blocked = self.blocked_at.lock().unwrap().is_some_and(|t| t.elapsed() < RELAY_AFTER_BLOCK);
+        let on_node = |media: Arc<Registry>, node: String| async move {
+            let res = media.request_for(&node, "music.search", json!({ "q": q, "n": n }), Duration::from_secs(40)).await?;
+            match res.get("error").and_then(Value::as_str) {
+                Some(e) => Err(e.to_string()),
+                None => Ok(res["json"].clone()),
+            }
+        };
+        if let Some((media, node)) = relay.clone() {
+            if blocked || media.settings().music_relay == "always" || crate::media::load::no_room_for_ytdlp() {
+                return on_node(media, node).await;
+            }
+        }
+        let tools = self.tools().await?;
+        match super::resolve::youtube_search_json(&tools, q, n).await {
+            Err(e) if is_block_error(&e) => {
+                *self.blocked_at.lock().unwrap() = Some(Instant::now());
+                match relay {
+                    Some((media, node)) => on_node(media, node).await,
+                    None => Err(e),
+                }
+            }
+            other => other,
+        }
+    }
+
     async fn info_on_node(&self, media: &Arc<Registry>, node: &str, url: &str, playlist: bool) -> Result<Vec<Track>, String> {
         let res = media.request_for(node, "music.info", json!({ "url": url, "playlist": playlist }), NODE_RESOLVE_TIMEOUT).await?;
         if let Some(e) = res.get("error").and_then(Value::as_str) {
@@ -600,6 +662,54 @@ impl MusicManager {
     pub fn added_by(&self, channel_id: &str, track_id: Option<&str>) -> Option<String> {
         let channels = self.channels.lock().unwrap();
         channels.get(channel_id)?.added_by(track_id).map(str::to_string)
+    }
+
+    /// A fila do canal agora (o mesmo que vai no `music:state`), ou `None` se nada toca nem espera.
+    pub fn snapshot(&self, channel_id: &str) -> Option<Value> {
+        let channels = self.channels.lock().unwrap();
+        channels.get(channel_id).filter(|c| !c.is_idle() || !c.history.is_empty()).map(|c| c.payload(channel_id, crate::now_ms()))
+    }
+
+    /// Uma faixa do canal (a que toca sem `track_id`), para favoritar.
+    pub fn track(&self, channel_id: &str, track_id: Option<&str>) -> Option<Track> {
+        let channels = self.channels.lock().unwrap();
+        let c = channels.get(channel_id)?;
+        match track_id {
+            Some(id) => c.find(id).cloned(),
+            None => c.current.as_ref().map(|p| p.track.clone()),
+        }
+    }
+
+    /// Muda a posição de uma música na fila (0 = a próxima).
+    pub fn move_track(&self, channel_id: &str, track_id: &str, pos: usize) -> Result<(), String> {
+        {
+            let mut channels = self.channels.lock().unwrap();
+            let chan = channels.get_mut(channel_id).ok_or("Nada tocando neste canal")?;
+            if !chan.move_to(track_id, pos) {
+                return Err(if chan.current.as_ref().is_some_and(|p| p.track.id == track_id) {
+                    "Essa música já está tocando".into()
+                } else {
+                    "Essa música não está na fila".into()
+                });
+            }
+        }
+        self.broadcast(channel_id);
+        Ok(())
+    }
+
+    /// Embaralha a fila do canal.
+    pub fn shuffle(&self, channel_id: &str) -> Result<(), String> {
+        {
+            let mut channels = self.channels.lock().unwrap();
+            let chan = channels.get_mut(channel_id).ok_or("Nada tocando neste canal")?;
+            if chan.queue.len() < 2 {
+                return Err("A fila tem menos de duas músicas".into());
+            }
+            let seed = (crate::now_ms() as u64) ^ 0x9E37_79B9_7F4A_7C15 | 1;
+            chan.shuffle(seed);
+        }
+        self.broadcast(channel_id);
+        Ok(())
     }
 
     /// Pausar, retomar, pular, voltar, recomeçar, remover ou limpar — sempre no canal de quem pediu.
@@ -895,6 +1005,25 @@ mod tests {
         let mut c = ChannelMusic::default();
         c.queue.extend(ids.iter().map(|id| track(id, Some(10_000))));
         c
+    }
+
+    #[test]
+    fn muda_a_posicao_e_embaralha() {
+        let mut c = chan(&["a", "b", "c", "d"]);
+        c.advance();
+        let ids = |c: &ChannelMusic| c.queue.iter().map(|t| t.id.clone()).collect::<Vec<_>>().join("");
+        assert_eq!(ids(&c), "bcd");
+        assert!(c.move_to("d", 0));
+        assert_eq!(ids(&c), "dbc");
+        assert!(c.move_to("d", 99), "além do fim vai para o fim");
+        assert_eq!(ids(&c), "bcd");
+        assert!(!c.move_to("a", 0), "a que toca não está na fila");
+        assert_eq!(c.find("a").unwrap().id, "a");
+        c.shuffle(12345);
+        let mut sorted: Vec<char> = ids(&c).chars().collect();
+        sorted.sort();
+        assert_eq!(sorted.into_iter().collect::<String>(), "bcd", "embaralhar não perde nem repete");
+        assert_eq!(c.current.as_ref().unwrap().track.id, "a");
     }
 
     #[test]

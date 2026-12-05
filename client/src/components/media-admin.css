@@ -137,3 +137,15 @@ input.ma-node-name {
 .ma-node-sfu .ma-sub {
   margin-left: 26px;
 }
+
+/* Busca no Spotify (MediaAdmin.jsx, SpotifySearch) */
+.ma-spotify-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.ma-spotify-row input {
+  flex: 1 1 160px;
+  min-width: 0;
+}

@@ -280,6 +280,7 @@ impl HostManager {
             .merge(crate::backgrounds::router())
             .merge(crate::agent::router())
             .merge(crate::voice_agent::router())
+            .merge(crate::music::search::router())
             .merge(crate::media::router())
             .merge(crate::modules::router())
             .merge(crate::roles::router())

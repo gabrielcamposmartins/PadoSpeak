@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Play,
   Pause,
@@ -29,6 +29,135 @@ const fmt = (sec) => {
 };
 
 /** Links soltos/colados: aceita vários, separados por linha ou espaço (ignora comentários do text/uri-list). */
+const SOURCE = { youtube: 'YouTube', spotify: 'Spotify' };
+/** Quanto esperar depois da última tecla para buscar. */
+const SEARCH_DELAY_MS = 2000;
+
+/**
+ * O campo da aba Música: um link (do YouTube ou do Spotify) vai direto para a fila; o nome de uma música busca no
+ * YouTube e no Spotify (sem o assistente, veja server/src/music/search.rs) e mostra os resultados ranqueados para
+ * escolher. Enter sem escolher põe o primeiro.
+ */
+function MusicSearchBox({ link, setLink, add }) {
+  const [found, setFound] = useState(null); // { q, results, spotify } | { q, error }
+  const [busy, setBusy] = useState(false);
+  const [sel, setSel] = useState(0);
+  const [open, setOpen] = useState(true);
+  const seq = useRef(0);
+  const term = link.trim();
+  const isLink = extractLinks(term).length > 0;
+  useEffect(() => {
+    if (isLink || term.length < 2) {
+      setFound(null);
+      setBusy(false);
+      return undefined;
+    }
+    const mine = ++seq.current;
+    setBusy(false);
+    // só busca depois de 2 s sem digitar (cada busca vai ao YouTube e ao Spotify: nada de uma por letra)
+    const t = setTimeout(async () => {
+      setBusy(true);
+      const res = await useStore.getState().searchMusic(term);
+      if (mine !== seq.current) return; // chegou uma busca mais nova
+      setBusy(false);
+      setFound({ q: term, ...res });
+      setSel(0);
+      setOpen(true);
+    }, SEARCH_DELAY_MS);
+    return () => clearTimeout(t);
+  }, [term, isLink]);
+  const results = found?.results || [];
+  const pick = (h) => {
+    add([h.url]);
+    setLink('');
+    setFound(null);
+  };
+  return (
+    <form
+      className="music-drop music-add"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (isLink) {
+          add(extractLinks(term));
+          setLink('');
+        } else if (results[sel]) pick(results[sel]);
+      }}
+    >
+      {!isLink && open && (busy || found || term.length >= 2) && term.length >= 2 && (
+        <div className="music-results" role="listbox" aria-label="Resultados da busca">
+          {busy && !results.length && (
+            <div className="music-results-note">
+              <LoaderCircle size={14} className="spin" /> Buscando…
+            </div>
+          )}
+          {!busy && found?.q !== term && <div className="music-results-note small">Pare de digitar para buscar…</div>}
+          {found?.error && <div className="music-results-note">{found.error}</div>}
+          {found && !found.error && !results.length && !busy && <div className="music-results-note">Nada encontrado para “{found.q}”.</div>}
+          {results.map((h, i) => (
+            <div
+              key={h.url}
+              role="option"
+              aria-selected={i === sel}
+              className={`music-result${i === sel ? ' on' : ''}`}
+              onMouseEnter={() => setSel(i)}
+              onClick={() => pick(h)}
+            >
+              {h.thumbnail ? <img src={h.thumbnail} alt="" loading="lazy" referrerPolicy="no-referrer" /> : <span className="music-result-img" />}
+              <span className="music-result-text">
+                <span className="music-result-title">{h.title}</span>
+                <span className="music-result-sub">
+                  <span className={`music-src ${h.source}`}>{SOURCE[h.source] || h.source}</span>
+                  {h.artist && <span>{h.artist}</span>}
+                  {h.durationMs ? <span>{fmt(h.durationMs / 1000)}</span> : null}
+                </span>
+              </span>
+              <button
+                type="button"
+                className="gloss mini"
+                title="Pôr na fila"
+                aria-label={`Pôr na fila: ${h.title}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  pick(h);
+                }}
+              >
+                <ListPlus size={13} />
+              </button>
+            </div>
+          ))}
+          {found && !found.error && found.spotify === false && results.length > 0 && (
+            <div className="music-results-note small">Só o YouTube: a busca no Spotify não está configurada neste servidor.</div>
+          )}
+        </div>
+      )}
+      <label htmlFor="musicLink">YouTube/Spotify</label>
+      <div className="music-add-row">
+        <input
+          id="musicLink"
+          value={link}
+          autoComplete="off"
+          onChange={(e) => setLink(e.target.value)}
+          onFocus={() => setOpen(true)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setOpen(false);
+            else if (e.key === 'ArrowDown' && results.length) {
+              e.preventDefault();
+              setSel((i) => (i + 1) % results.length);
+            } else if (e.key === 'ArrowUp' && results.length) {
+              e.preventDefault();
+              setSel((i) => (i - 1 + results.length) % results.length);
+            }
+          }}
+          placeholder="Cole um link ou digite o nome da música"
+        />
+        <button className="go" disabled={!term || (!isLink && !results.length)}>
+          Adicionar
+        </button>
+      </div>
+    </form>
+  );
+}
+
 export function extractLinks(text) {
   return [
     ...new Set(
@@ -451,29 +580,7 @@ export default function MusicPanel() {
           <Lock size={14} aria-hidden="true" /> Só quem tem permissão pode pôr músicas neste servidor.
         </p>
       )}
-      {channelId && canAdd && (
-        <form
-          className="music-drop music-add"
-          onSubmit={(e) => {
-            e.preventDefault();
-            add(extractLinks(link));
-            setLink('');
-          }}
-        >
-          <label htmlFor="musicLink">YouTube/Spotify</label>
-          <div className="music-add-row">
-            <input
-              id="musicLink"
-              value={link}
-              onChange={(e) => setLink(e.target.value)}
-              placeholder="Cole ou arraste um link do YouTube ou Spotify"
-            />
-            <button className="go" disabled={!link.trim()}>
-              Adicionar
-            </button>
-          </div>
-        </form>
-      )}
+      {channelId && canAdd && <MusicSearchBox link={link} setLink={setLink} add={add} />}
 
       {dragging && channelId && canAdd && <div className="drop-overlay">Solte para adicionar à fila</div>}
     </div>

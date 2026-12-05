@@ -11,6 +11,8 @@ pub mod library;
 pub mod pot;
 pub mod queue;
 pub mod resolve;
+pub mod search;
+pub mod spotify;
 pub mod stream;
 pub mod tools;
 

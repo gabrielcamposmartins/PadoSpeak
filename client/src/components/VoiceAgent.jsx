@@ -7,11 +7,12 @@
  * - `useAgentVoice` + `AgentMicButton`: conversar por voz na janela do assistente.
  */
 import { useEffect, useRef, useState } from 'react';
-import { Sparkles, Mic, MicOff, LoaderCircle, Volume2, Pause, Play, Zap, X, Ban } from 'lucide-react';
+import { Sparkles, Mic, MicOff, LoaderCircle, Volume2, Volume1, VolumeX, Pause, Play, Zap, X, Ban, AudioLines, History } from 'lucide-react';
 import { useStore } from '../store.js';
 import { startListening, playSpeech, stopSpeech, openMic } from '../lib/voiceAgent.js';
 import { requestContext } from '../lib/agentContext.js';
 import { plain } from '../lib/text.js';
+import { SoundIcon } from './SoundIcons.jsx';
 
 /** Configurações do servidor: o assistente do servidor (só administradores mudam). */
 export function GuildVoiceAgent({ guildId }) {
@@ -211,9 +212,42 @@ function CallSection() {
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, [last]);
-  if (!cfg?.enabled || !cfg.ownerReady || !cfg.available) return null;
+  const soundsOnly = !(cfg?.enabled && cfg.ownerReady);
+  if (!cfg?.available || (soundsOnly && !(cfg.triggerCount > 0) && !cfg.musicVoice)) return null;
   const st = useStore.getState();
   const word = mine?.word || cfg.word;
+  if (soundsOnly) {
+    // só os sons por palavra: a voz passa pelo reconhecimento de voz, mas ninguém fala com o assistente
+    return (
+      <div className="agent-top-sec">
+        <div className="agent-top-row">
+          <AudioLines size={15} className="agent-top-ico" aria-hidden="true" />
+          <span className="agent-top-label">
+            {(() => {
+              const what = [cfg.triggerCount > 0 && 'Gatilhos falados', cfg.musicVoice && 'músicas por voz'].filter(Boolean).join(' e ');
+              const cap = what.charAt(0).toUpperCase() + what.slice(1);
+              // só as músicas: feminino; com os sons: masculino
+              const end = cfg.triggerCount > 0 ? 'os' : 'as';
+              return pausedMe ? `${cap} pausad${end} para você` : `${cap} ligad${end}`;
+            })()}
+            {!pausedMe && <small> · {cfg.musicVoice ? `diga “${cfg.musicWords?.[0]?.word || 'toque'} <música>”` : 'falar a frase de um gatilho dispara o evento dele'}</small>}
+          </span>
+          <span className="agent-top-actions">
+            <HeardButton guildId={guildId} />
+            <button
+              type="button"
+              className="agent-top-btn"
+              onClick={() => st.setAppearance({ voiceAgentOff: !pausedMe })}
+              title={pausedMe ? 'Voltar a mandar a sua voz para os sons por palavra' : 'Não mandar a sua voz para os sons por palavra'}
+            >
+              {pausedMe ? <Mic size={13} /> : <MicOff size={13} />}
+              {pausedMe ? 'Voltar' : 'Pausar para mim'}
+            </button>
+          </span>
+        </div>
+      </div>
+    );
+  }
   let label;
   if (cfg.blockedMe) label = 'Assistente ouvindo a chamada (você não fala com ele neste servidor)';
   else if (pausedAll) label = `Assistente pausado para todos${pausedAll.by ? ` por ${plain(pausedAll.by)}` : ''}`;
@@ -231,6 +265,8 @@ function CallSection() {
           {hint && <small> · {hint}</small>}
         </span>
         <span className="agent-top-actions">
+          <HeardButton guildId={guildId} />
+          {!pausedMe && <SpeechVolume />}
           {!pausedAll && !cfg.blockedMe && (
             <button
               type="button"
@@ -283,6 +319,9 @@ function WindowSection() {
       <div className="agent-top-row">
         {w.state === 'thinking' || w.state === 'connecting' ? <LoaderCircle size={15} className="spin agent-top-ico" /> : <Mic size={15} className="agent-top-ico" />}
         <span className="agent-top-label">{WINDOW_STATE[w.state] || WINDOW_STATE.listening}</span>
+        <span className="agent-top-actions">
+          <SpeechVolume />
+        </span>
       </div>
       {w.partial && <div className="agent-top-heard">“{w.partial}”</div>}
       {w.error && <div className="agent-top-note">{w.error}</div>}
@@ -291,11 +330,299 @@ function WindowSection() {
   );
 }
 
+/** Abre "O que o assistente ouviu": as últimas leituras da voz e o que cada uma ativou. */
+function HeardButton({ guildId }) {
+  return (
+    <button
+      type="button"
+      className="agent-top-btn icon"
+      aria-label="O que o assistente ouviu"
+      title="O que o assistente ouviu (as últimas falas e o que ativaram)"
+      onClick={() => useStore.getState().openModal({ type: 'agentHeard', guildId })}
+    >
+      <History size={13} />
+    </button>
+  );
+}
+
+const HEARD_KIND = {
+  assistant: ['Assistente', 'ok'],
+  armed: ['Palavra de ativação', 'ok'],
+  sound: ['Som', 'sound'],
+  event: ['Gatilho', 'sound'],
+  music: ['Música', 'music'],
+  filtered: ['Filtro', 'warn'],
+  ignored: ['Ignorada', 'warn'],
+  none: ['Sem ativação', 'none'],
+};
+
+/**
+ * "O que o assistente ouviu" (botão na barra do agente), no estilo do diagnóstico da chamada: as 5 últimas leituras
+ * do reconhecimento de voz de quem olha (ou, para administradores do servidor, de outra pessoa) e o que cada uma
+ * ativou. Em tempo real: o que está sendo ouvido agora aparece na hora, e cada leitura nova chega por aviso do servidor
+ * (`agent:heard`).
+ */
+export function AgentHeardModal({ guildId, close }) {
+  const meId = useStore((s) => s.me?.id);
+  const tick = useStore((s) => s.heardTick);
+  const live = useStore((s) => s.callAgentLive);
+  const listening = useStore((s) => Boolean(s.callAgent && s.callAgent.state !== 'off'));
+  const [who, setWho] = useState('');
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
+  const [copied, setCopied] = useState(false);
+  const [, setNow] = useState(0);
+  const target = who || meId;
+  const load = () =>
+    useStore
+      .getState()
+      .api()
+      .get(`/api/agent/voice/guilds/${guildId}/heard${who ? `?user=${encodeURIComponent(who)}` : ''}`)
+      .then((d) => {
+        setData(d);
+        setError(null);
+      })
+      .catch((e) => setError(e.message));
+  useEffect(() => {
+    load();
+  }, [guildId, who]);
+  // leitura nova desta pessoa (ou de alguém, para a lista de pessoas do administrador)
+  useEffect(() => {
+    if (tick?.guildId === guildId && (tick.userId === target || data?.admin)) load();
+  }, [tick?.n]);
+  // o "ao vivo" some sozinho depois de uns segundos sem fala
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  const people = data?.people || [];
+  const options = [{ id: '', displayName: 'Eu' }, ...people.filter((p) => p.id !== meId)];
+  const mine = !who || who === meId;
+  const liveText = mine && live && Date.now() - live.at < 4000 ? live.text : null;
+  const entries = data?.entries || [];
+  const report = entries
+    .map((h) => `${new Date(h.at).toLocaleTimeString('pt-BR')}  "${h.text}"  → ${h.activation.map((a) => `${(HEARD_KIND[a.kind] || [a.kind])[0]}${a.detail ? `: ${a.detail}` : ''}`).join(', ')}`)
+    .join('\n');
+  return (
+    <>
+      <div className="modal-body">
+        <h2>O que o assistente ouviu</h2>
+        <p className="sub">As últimas falas que o reconhecimento de voz entendeu nesta chamada e o que cada uma ativou (só na memória, por 30 min).</p>
+        {data?.admin && options.length > 1 && (
+          <label className="field heard-who">
+            <span>De quem</span>
+            <select value={who} onChange={(e) => setWho(e.target.value)}>
+              {options.map((p) => (
+                <option key={p.id || 'eu'} value={p.id}>
+                  {p.id ? plain(p.displayName) : 'Eu'}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <div className="latency-chart heard-panel">
+          <div className="lc-title">
+            <b>{mine ? 'Você' : plain(data?.user?.displayName || '')}</b>
+            <span>
+              {mine ? (listening ? 'ao vivo · cada fala aparece assim que termina' : 'o assistente não está ouvindo você agora') : 'atualiza a cada fala'}
+            </span>
+          </div>
+          {mine && (
+            <div className={`heard-live${liveText ? ' on' : ''}`} aria-live="polite">
+              <span className="heard-dot" aria-hidden="true" />
+              {liveText ? `“${liveText}”` : listening ? 'Esperando fala…' : '—'}
+            </div>
+          )}
+          {error && <div className="lc-empty heard-empty">{error}</div>}
+          {!error && data && !entries.length && <div className="lc-empty heard-empty">Nenhuma fala entendida ainda (ou faz mais de 30 minutos).</div>}
+          {entries.length > 0 && (
+            <table className="lc-table heard-table">
+              <thead>
+                <tr>
+                  <th>Hora</th>
+                  <th>Fala</th>
+                  <th>Ativação</th>
+                </tr>
+              </thead>
+              <tbody>
+                {entries.map((h) => (
+                  <tr key={`${h.at}-${h.text}`}>
+                    <td>{new Date(h.at).toLocaleTimeString('pt-BR')}</td>
+                    <td className="heard-text">“{h.text}”</td>
+                    <td>
+                      {h.activation.map((a, i) => {
+                        const [label, tone] = HEARD_KIND[a.kind] || [a.kind, 'none'];
+                        return (
+                          <span key={i} className={`heard-tag ${tone}`} title={a.detail || ''}>
+                            <span className="lc-key" />
+                            {label}
+                            {a.detail && a.kind !== 'assistant' ? `: ${a.detail}` : ''}
+                          </span>
+                        );
+                      })}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+      <div className="modal-foot">
+        <button className="btn ghost" onClick={close}>
+          Fechar
+        </button>
+        <button
+          className={`btn${copied ? ' green' : ''}`}
+          disabled={!entries.length}
+          onClick={() => {
+            navigator.clipboard?.writeText(report).catch(() => {});
+            setCopied(true);
+          }}
+        >
+          {copied ? 'Copiado' : 'Copiar'}
+        </button>
+      </div>
+    </>
+  );
+}
+
+/**
+ * Configurações do servidor → Geral → Voz: músicas por voz. "toque <música>" (ou outra palavra da lista) no começo da
+ * fala busca a música e põe a primeira na fila, sem o assistente; a voz avisa a todos.
+ */
+export function GuildMusicVoice({ guildId }) {
+  const agent = useStore((s) => s.config?.agent === true);
+  const musicOn = useStore((s) => s.config?.modules?.music !== false);
+  const cfg = useStore((s) => s.voiceAgent[guildId]);
+  const [word, setWord] = useState('');
+  const [lang, setLang] = useState('pt');
+  const [busy, setBusy] = useState(false);
+  const st = useStore.getState();
+  if (!agent || !musicOn || !cfg) return null;
+  const words = cfg.musicWords || [];
+  const save = async (patch) => {
+    setBusy(true);
+    try {
+      const d = await st.api().put(`/api/agent/voice/guilds/${guildId}`, patch);
+      useStore.setState((s) => ({ voiceAgent: { ...s.voiceAgent, [guildId]: d } }));
+      return true;
+    } catch (e) {
+      st.notify(e.message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="field voice-triggers music-voice">
+      <label className="checkbox">
+        <input type="checkbox" checked={Boolean(cfg.musicVoice)} disabled={busy} onChange={(e) => save({ musicVoice: e.target.checked })} />
+        <span>
+          Tocar músicas por voz
+          <small className="check-hint">
+            Quem pode pôr músicas fala, no começo da frase, uma palavra da lista e o nome da música (“toque Evidências”, “play Shape of You”): a
+            música é buscada no YouTube e no Spotify, sem o assistente, a primeira entra na fila e uma voz avisa a todos. O idioma de cada palavra
+            ajusta a busca.{!cfg.available && ' O servidor de modelos de voz não está ligado agora.'}
+          </small>
+        </span>
+      </label>
+      {cfg.musicVoice && (
+        <>
+          <ul className="voice-triggers-list">
+            {words.map((m) => (
+              <li key={m.word}>
+                <span className="voice-trigger-word">“{m.word} …”</span>
+                <span className="voice-trigger-sound">{m.lang === 'en' ? 'busca em inglês' : 'busca em português'}</span>
+                <button
+                  type="button"
+                  className="ico-btn"
+                  disabled={busy || words.length <= 1}
+                  aria-label={`Tirar a palavra ${m.word}`}
+                  title={words.length <= 1 ? 'Deixe pelo menos uma palavra (ou desligue a opção)' : 'Tirar'}
+                  onClick={() => save({ musicWords: words.filter((x) => x.word !== m.word) })}
+                >
+                  <X size={13} />
+                </button>
+              </li>
+            ))}
+          </ul>
+          <form
+            className="voice-triggers-add"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (word.trim() && (await save({ musicWords: [...words, { word: word.trim(), lang }] }))) setWord('');
+            }}
+          >
+            <input value={word} onChange={(e) => setWord(e.target.value)} placeholder="palavra (ex.: bota)" maxLength={24} aria-label="Nova palavra de música" disabled={busy} />
+            <select value={lang} onChange={(e) => setLang(e.target.value)} aria-label="Idioma da busca" disabled={busy}>
+              <option value="pt">Português</option>
+              <option value="en">Inglês</option>
+            </select>
+            <button className="btn small-btn" disabled={busy || !word.trim()}>
+              Adicionar
+            </button>
+          </form>
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
+ * O volume da voz do assistente (vale para o da chamada e o da janela, na hora): fica recolhido no ícone e abre ao
+ * clicar nele.
+ */
+function SpeechVolume() {
+  const volume = useStore((s) => s.prefs.agentVoiceVolume ?? 1);
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+  useEffect(() => {
+    if (!open) return undefined;
+    // fecha ao clicar fora
+    const away = (e) => {
+      if (!ref.current?.contains(e.target)) setOpen(false);
+    };
+    document.addEventListener('pointerdown', away);
+    return () => document.removeEventListener('pointerdown', away);
+  }, [open]);
+  const Icon = volume === 0 ? VolumeX : volume < 0.6 ? Volume1 : Volume2;
+  const pct = Math.round(volume * 100);
+  return (
+    <span ref={ref} className={`agent-vol${open ? ' open' : ''}`}>
+      <button
+        type="button"
+        className="agent-top-btn icon"
+        aria-expanded={open}
+        aria-label={`Volume da voz do assistente: ${pct}%`}
+        title={`Volume da voz do assistente: ${pct}%`}
+        onClick={() => setOpen((o) => !o)}
+      >
+        <Icon size={13} />
+      </button>
+      {open && (
+        <span className="agent-vol-pop">
+          <input
+            type="range"
+            min="0"
+            max="150"
+            step="5"
+            value={pct}
+            aria-label="Volume da voz do assistente"
+            onChange={(e) => useStore.getState().setAppearance({ agentVoiceVolume: Number(e.target.value) / 100 })}
+          />
+          <small>{pct}%</small>
+        </span>
+      )}
+    </span>
+  );
+}
+
 /** Na barra de cena do topo: flutua ao lado das opções de áudio, sem empurrar nada, enquanto algum assistente ouve. */
 export function AgentTopPanel() {
   const call = useStore((s) => {
     const g = s.voice && !s.voice.dm ? s.voiceAgent[s.voice.guildId] : null;
-    return Boolean(g?.enabled && g.ownerReady && g.available);
+    return Boolean(g?.available && ((g.enabled && g.ownerReady) || g.triggerCount > 0 || g.musicVoice));
   });
   const win = useStore((s) => Boolean(s.windowAgent));
   if (!call && !win) return null;
@@ -398,5 +725,375 @@ export function AgentMicButton({ voice, disabled }) {
     >
       <Mic size={17} />
     </button>
+  );
+}
+
+/** Busca (e guarda na loja) as opções do assistente do servidor. */
+function useGuildAgent(guildId) {
+  const cfg = useStore((s) => s.voiceAgent[guildId]);
+  useEffect(() => {
+    useStore
+      .getState()
+      .api()
+      .get(`/api/agent/voice/guilds/${guildId}`)
+      .then((d) => useStore.setState((s) => ({ voiceAgent: { ...s.voiceAgent, [guildId]: d } })))
+      .catch(() => {});
+  }, [guildId]);
+  return cfg;
+}
+
+/**
+ * Configurações do servidor → Sons e gatilhos: os gatilhos falados. Cada gatilho liga uma frase a um evento (tocar um
+ * som, pausar a música, pôr uma música na fila…); quando alguém da chamada fala a frase, o evento roda com as permissões
+ * de quem falou, sem chamar o assistente. O catálogo de eventos (e os argumentos de cada um) vem do servidor
+ * (`server/src/voice_agent.rs`, EVENTS).
+ */
+export function GuildTriggers({ guildId, soundsOff }) {
+  const agent = useStore((s) => s.config?.agent === true);
+  const cfg = useGuildAgent(guildId);
+  const [mine, setMine] = useState(null);
+  const [word, setWord] = useState('');
+  const [event, setEvent] = useState('');
+  const [args, setArgs] = useState({});
+  const [busy, setBusy] = useState(false);
+  const st = useStore.getState();
+  useEffect(() => {
+    st.api()
+      .get('/api/sounds')
+      .then((d) => setMine(d.sounds || []))
+      .catch(() => setMine([]));
+  }, []);
+  if (!agent || !cfg) return null;
+  const list = cfg.triggers || [];
+  const events = cfg.events || [];
+  const def = events.find((e) => e.id === event);
+  const groups = [...new Set(events.map((e) => e.group))];
+  const save = async (triggers) => {
+    setBusy(true);
+    try {
+      const d = await st.api().put(`/api/agent/voice/guilds/${guildId}`, { triggers: triggers.map((t) => ({ word: t.word, event: t.event, args: t.args || {} })) });
+      useStore.setState((s) => ({ voiceAgent: { ...s.voiceAgent, [guildId]: d } }));
+      return true;
+    } catch (e) {
+      st.notify(e.message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+  const pickEvent = (id) => {
+    setEvent(id);
+    // a primeira opção de cada escolha já vem marcada
+    const d = events.find((e) => e.id === id);
+    setArgs(Object.fromEntries((d?.args || []).filter((a) => a.kind === 'choice').map((a) => [a.key, a.options[0]?.value || ''])));
+  };
+  const ready = def && word.trim() && def.args.every((a) => String(args[a.key] || '').trim());
+  const add = async (e) => {
+    e.preventDefault();
+    if (!ready) return;
+    if (await save([...list, { word: word.trim(), event, args }])) {
+      setWord('');
+      setEvent('');
+      setArgs({});
+    }
+  };
+  const reserved = [...new Set([cfg.word, ...(cfg.reserved || [])])].join(', ');
+  return (
+    <div className="field voice-triggers">
+      <small>
+        Quando alguém da chamada fala a frase de um gatilho, o evento dele acontece na hora, sem chamar o assistente antes (“parar música” →
+        pausar a música; “suspeito” → tocar o som “suspeito”). Vale com as permissões de quem falou. A voz passa pelo servidor de modelos de voz
+        só quando há fala, e nada é gravado. Não dá para usar: {reserved}.{!cfg.available && ' O servidor de modelos de voz não está ligado agora.'}
+      </small>
+      {list.length > 0 && (
+        <ul className="voice-triggers-list">
+          {list.map((t) => (
+            <li key={t.word}>
+              <span className="voice-trigger-word">“{t.word}”</span>
+              <span className="voice-trigger-arrow" aria-hidden="true">→</span>
+              <span className="voice-trigger-sound">
+                {t.event === 'play_sound' ? (
+                  t.sound ? (
+                    <>
+                      <SoundIcon icon={t.sound.icon} className="snd-ico voice-trigger-ico" /> Tocar o som {t.sound.name}
+                    </>
+                  ) : (
+                    <em>Tocar um som (o som foi apagado)</em>
+                  )
+                ) : (
+                  t.label
+                )}
+                {t.event === 'play_sound' && soundsOff && <em> · os sons rápidos estão desligados</em>}
+                <code className="voice-trigger-id">{t.event}</code>
+              </span>
+              <button
+                type="button"
+                className="ico-btn"
+                disabled={busy}
+                aria-label={`Tirar o gatilho ${t.word}`}
+                title="Tirar"
+                onClick={() => save(list.filter((x) => x.word !== t.word))}
+              >
+                <X size={13} />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <form className="voice-triggers-add trigger-form" onSubmit={add}>
+        <input value={word} onChange={(e) => setWord(e.target.value)} placeholder="frase falada (ex.: parar música)" maxLength={40} aria-label="Frase do gatilho" disabled={busy} />
+        <select value={event} onChange={(e) => pickEvent(e.target.value)} aria-label="Evento" disabled={busy}>
+          <option value="">Escolha o evento…</option>
+          {groups.map((g) => (
+            <optgroup key={g} label={g}>
+              {events
+                .filter((e) => e.group === g)
+                .map((e) => (
+                  <option key={e.id} value={e.id}>
+                    {e.label} ({e.id})
+                  </option>
+                ))}
+            </optgroup>
+          ))}
+        </select>
+        {def?.args.map((a) =>
+          a.kind === 'sound' ? (
+            <select key={a.key} value={args[a.key] || ''} onChange={(e) => setArgs({ ...args, [a.key]: e.target.value })} aria-label={a.label} disabled={busy || !mine}>
+              <option value="">{mine && !mine.length ? 'Você ainda não tem sons rápidos' : `${a.label}: escolha um dos seus sons…`}</option>
+              {(mine || []).map((x) => (
+                <option key={x.id} value={x.id}>
+                  {x.name}
+                </option>
+              ))}
+            </select>
+          ) : a.kind === 'choice' ? (
+            <select key={a.key} value={args[a.key] || ''} onChange={(e) => setArgs({ ...args, [a.key]: e.target.value })} aria-label={a.label} disabled={busy}>
+              {a.options.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {a.label}: {o.label}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <input
+              key={a.key}
+              value={args[a.key] || ''}
+              onChange={(e) => setArgs({ ...args, [a.key]: e.target.value })}
+              placeholder={a.label}
+              maxLength={200}
+              aria-label={a.label}
+              disabled={busy}
+            />
+          ),
+        )}
+        <button className="btn small-btn" disabled={busy || !ready}>
+          Adicionar
+        </button>
+      </form>
+      {def?.args.some((a) => a.kind === 'sound') && mine && !mine.length && (
+        <p className="kv">
+          Este evento usa um dos seus sons rápidos, e você ainda não tem nenhum.{' '}
+          <button type="button" className="btn small-btn" onClick={() => st.openModal({ type: 'sounds' })}>
+            Abrir a biblioteca de sons
+          </button>
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** Configurações do servidor → Registro do assistente: o filtro de palavrões e as conversas com o assistente. */
+export function GuildAgentLog({ guildId }) {
+  const cfg = useGuildAgent(guildId);
+  const st = useStore.getState();
+  const [entries, setEntries] = useState(null);
+  const [more, setMore] = useState(false);
+  const [status, setStatus] = useState('');
+  const [open, setOpen] = useState(null);
+  const [confirming, setConfirming] = useState(false);
+  const tick = useStore((s) => s.agentLogTick?.[guildId] || 0);
+  const load = async (before) => {
+    const q = new URLSearchParams({ limit: '40' });
+    if (before) q.set('before', String(before));
+    if (status) q.set('status', status);
+    const d = await st.api().get(`/api/agent/voice/guilds/${guildId}/log?${q}`);
+    setEntries((cur) => (before ? [...(cur || []), ...d.entries] : d.entries));
+    setMore(d.more);
+  };
+  // carrega de novo ao mudar o filtro e quando chega conversa nova (`agentLogTick`, veja a loja)
+  useEffect(() => {
+    load().catch((e) => st.notify(e.message));
+  }, [guildId, status, tick]);
+  useEffect(() => {
+    if (!confirming) return undefined;
+    const t = setTimeout(() => setConfirming(false), 5000);
+    return () => clearTimeout(t);
+  }, [confirming]);
+  // apagar tudo pede um segundo clique (o aviso de confirmação fecharia as configurações)
+  const clearAll = async () => {
+    if (!confirming) return setConfirming(true);
+    setConfirming(false);
+    try {
+      await st.api().del(`/api/agent/voice/guilds/${guildId}/log`);
+      setEntries([]);
+      setMore(false);
+    } catch (e) {
+      st.notify(e.message);
+    }
+  };
+  const remove = async (id) => {
+    try {
+      await st.api().del(`/api/agent/voice/guilds/${guildId}/log/${id}`);
+      setEntries((cur) => cur.filter((e) => e.id !== id));
+    } catch (e) {
+      st.notify(e.message);
+    }
+  };
+  return (
+    <>
+      {cfg && <BannedWords guildId={guildId} cfg={cfg} />}
+      <div className="settings-sec agent-log-head">
+        Conversas com o assistente
+        <span className="agent-log-tools">
+          <select value={status} onChange={(e) => setStatus(e.target.value)} aria-label="Mostrar">
+            <option value="">Todas</option>
+            <option value="ok">Respondidas</option>
+            <option value="error">Com erro</option>
+            <option value="filtered">Barradas pelo filtro</option>
+          </select>
+          {entries?.length > 0 && (
+            <button type="button" className={`btn small-btn${confirming ? ' red' : ''}`} onClick={clearAll}>
+              {confirming ? 'Clique de novo para apagar tudo' : 'Apagar tudo'}
+            </button>
+          )}
+        </span>
+      </div>
+      <small className="kv">
+        Cada pedido ao assistente do servidor (na chamada e com @assistente): quem pediu, onde, o que respondeu e as ferramentas que usou. Ficam
+        as últimas 2.000 conversas, por até 90 dias.
+      </small>
+      {entries === null ? (
+        <p className="kv">Carregando…</p>
+      ) : entries.length === 0 ? (
+        <p className="kv agent-log-empty">Nenhuma conversa registrada{status ? ' com esse filtro' : ''}.</p>
+      ) : (
+        <ul className="agent-log">
+          {entries.map((e) => (
+            <li key={e.id} className={`agent-log-item ${e.status}`}>
+              <button type="button" className="agent-log-sum" aria-expanded={open === e.id} onClick={() => setOpen(open === e.id ? null : e.id)}>
+                <span className="agent-log-meta">
+                  <b>{plain(e.user?.displayName || e.user?.username || 'Alguém')}</b>
+                  <span>
+                    {e.source === 'voice' ? '🔊' : '#'} {plain(e.channelName || 'canal apagado')}
+                  </span>
+                  <time dateTime={new Date(e.at).toISOString()}>{new Date(e.at).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })}</time>
+                  <span className={`agent-log-badge ${e.status}`}>
+                    {e.status === 'ok' ? `${e.tools.length ? `${e.tools.length} ferramenta${e.tools.length > 1 ? 's' : ''}` : 'respondida'}` : e.status === 'error' ? 'erro' : 'filtro'}
+                  </span>
+                </span>
+                <span className="agent-log-q">{e.question}</span>
+              </button>
+              {open === e.id && (
+                <div className="agent-log-detail">
+                  {e.answer && (
+                    <p className="agent-log-a">
+                      <Sparkles size={13} aria-hidden="true" /> {e.answer}
+                    </p>
+                  )}
+                  {e.detail && <p className="agent-log-err">{e.detail}</p>}
+                  {e.tools.length > 0 && (
+                    <ol className="agent-log-tools-list">
+                      {e.tools.map((t, i) => (
+                        <li key={i} className={t.ok ? '' : 'bad'}>
+                          <code>{t.name}</code> <span className="agent-log-args">{t.input}</span>
+                          {!t.ok && <span className="agent-log-err"> — {t.error}</span>}
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                  <div className="agent-log-foot">
+                    <small>{(e.ms / 1000).toFixed(1)} s</small>
+                    <button type="button" className="btn small-btn" onClick={() => remove(e.id)}>
+                      Apagar esta
+                    </button>
+                  </div>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {more && (
+        <button type="button" className="btn small-btn agent-log-more" onClick={() => load(entries[entries.length - 1]?.at).catch((e) => st.notify(e.message))}>
+          Mostrar mais antigas
+        </button>
+      )}
+    </>
+  );
+}
+
+/** O filtro de palavrões do assistente do servidor: com uma palavra da lista, o pedido nem chega ao modelo. */
+function BannedWords({ guildId, cfg }) {
+  const st = useStore.getState();
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const words = cfg.banned || [];
+  const save = async (patch) => {
+    setBusy(true);
+    try {
+      const d = await st.api().put(`/api/agent/voice/guilds/${guildId}`, patch);
+      useStore.setState((s) => ({ voiceAgent: { ...s.voiceAgent, [guildId]: d } }));
+      return true;
+    } catch (e) {
+      st.notify(e.message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+  const add = async (e) => {
+    e.preventDefault();
+    const extra = text
+      .split(/[,\n]/)
+      .map((w) => w.trim())
+      .filter(Boolean);
+    if (extra.length && (await save({ banned: [...words, ...extra] }))) setText('');
+  };
+  return (
+    <>
+      <div className="settings-sec">Filtro de palavrões</div>
+      <label className="checkbox">
+        <input type="checkbox" checked={cfg.filter !== false} disabled={busy} onChange={(e) => save({ filter: e.target.checked })} />
+        <span>
+          Barrar pedidos com palavras de baixo calão
+          <small className="check-hint">
+            Um pedido com uma palavra da lista nem chega ao modelo (não gasta nada): o assistente só responde que não atende esse tipo de pedido.
+            Vale na chamada e no @assistente. Maiúsculas e acentos não importam; um * no fim vale para o começo da palavra (fod* barra foda,
+            fodase…).
+          </small>
+        </span>
+      </label>
+      {cfg.filter !== false && (
+        <div className="field">
+          <ul className="banned-words">
+            {words.map((w) => (
+              <li key={w}>
+                {w}
+                <button type="button" className="ico-btn" disabled={busy} aria-label={`Tirar ${w} da lista`} title="Tirar" onClick={() => save({ banned: words.filter((x) => x !== w) })}>
+                  <X size={12} />
+                </button>
+              </li>
+            ))}
+            {!words.length && <li className="empty">A lista está vazia.</li>}
+          </ul>
+          <form className="gs-name-row" onSubmit={add}>
+            <input value={text} onChange={(e) => setText(e.target.value)} placeholder="palavras separadas por vírgula" maxLength={400} aria-label="Palavras para barrar" />
+            <button className="btn small-btn" disabled={busy || !text.trim()}>
+              Adicionar
+            </button>
+          </form>
+        </div>
+      )}
+    </>
   );
 }

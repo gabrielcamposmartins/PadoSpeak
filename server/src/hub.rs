@@ -111,6 +111,9 @@ pub struct Participant {
     screen_stream_id: Option<String>,
     /// Silenciado para todos por um moderador (os outros não ouvem a voz dele).
     server_muted: bool,
+    /// Ensurdecido por um moderador: não ouve a chamada (e a voz dele também não vai para os outros).
+    #[serde(default)]
+    server_deafened: bool,
     /// Quando entrou no canal (para o registro saber quanto tempo ficou).
     #[serde(skip)]
     joined_at: i64,
@@ -576,7 +579,7 @@ impl Hub {
                     .map(|p| {
                         json!({
                             "id": p.user.id, "name": plain_text(&p.user.display_name), "username": p.user.username,
-                            "muted": p.muted || p.server_muted, "deafened": p.deafened, "camera": p.video, "screen": p.screen,
+                            "muted": p.muted || p.server_muted || p.server_deafened, "deafened": p.deafened || p.server_deafened, "camera": p.video, "screen": p.screen,
                         })
                     })
                     .collect()
@@ -593,6 +596,17 @@ impl Hub {
             let ch = s.conn_voice.get(c)?;
             let first = s.voice.get(ch)?.first()?;
             Some((ch.clone(), if first.dm_users.is_some() { String::new() } else { first.guild_id.clone() }))
+        })
+    }
+
+    /// A conexão de voz de uma pessoa num canal de voz deste servidor (para a moderação pelo assistente).
+    pub fn voice_peer_in_guild(&self, user_id: &str, guild_id: &str) -> Option<String> {
+        let s = self.state.lock().unwrap();
+        let conns = s.user_conns.get(user_id)?;
+        conns.iter().find_map(|c| {
+            let ch = s.conn_voice.get(c)?;
+            let p = s.voice.get(ch)?.iter().find(|p| &p.peer_id == c)?;
+            (p.dm_users.is_none() && p.guild_id == guild_id).then(|| c.clone())
         })
     }
 
@@ -2301,6 +2315,7 @@ impl Hub {
                     camera_stream_id: stream_id("cameraStreamId"),
                     screen_stream_id: stream_id("screenStreamId"),
                     server_muted: false,
+            server_deafened: false,
                     // Voltando depois de reiniciar: o tempo na chamada continua contando de quando entrou.
                     joined_at: resume
                         .and_then(|r| r.get("since"))
@@ -2545,6 +2560,40 @@ impl Hub {
                 })
             }
 
+            // A fila do canal de quem pede (o assistente usa para achar os ids das músicas).
+            "music:queue" => {
+                let Some((channel_id, _)) = self.voice_channel_of(conn_id) else {
+                    return err("Entre no canal de voz para ver a fila");
+                };
+                Some(app.music.snapshot(&channel_id).unwrap_or_else(|| json!({ "channelId": channel_id, "current": null, "queue": [], "history": [] })))
+            }
+            // Muda a posição de uma música na fila (`position`: 0 = a próxima) ou embaralha a fila.
+            "music:move" | "music:shuffle" => {
+                let Some((channel_id, guild_id)) = self.voice_channel_of(conn_id) else {
+                    return err("Entre no canal de voz para mexer na fila");
+                };
+                use crate::api::perm;
+                let perms = crate::api::member_perms(app, &guild_id, &user.id).await.ok().flatten().unwrap_or(0);
+                let r = if op == "music:shuffle" {
+                    if !perm::has(perms, perm::MUSIC_CLEAR) {
+                        return err("Você não tem permissão para embaralhar a fila neste servidor");
+                    }
+                    app.music.shuffle(&channel_id)
+                } else {
+                    let track_id = str_field("trackId");
+                    let pos = d.get("position").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let own = app.music.added_by(&channel_id, Some(&track_id)).as_deref() == Some(user.id.as_str());
+                    if !own && !perm::has(perms, perm::MUSIC_REMOVE_OTHERS) {
+                        return err("Você não tem permissão para mudar a posição da música de outra pessoa neste servidor");
+                    }
+                    app.music.move_track(&channel_id, &track_id, pos)
+                };
+                Some(match r {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(e) => json!({ "error": e }),
+                })
+            }
+
             "music:pause" | "music:resume" | "music:skip" | "music:previous" | "music:restart" | "music:remove" | "music:clear" => {
                 let Some((channel_id, guild_id)) = self.voice_channel_of(conn_id) else {
                     return err("Entre no canal de voz para controlar a música");
@@ -2650,7 +2699,7 @@ impl Hub {
                 let guild_id = target.guild_id.clone();
                 use crate::api::perm;
                 let flag = match action.as_str() {
-                    "mute" | "unmute" => perm::MUTE,
+                    "mute" | "unmute" | "deafen" | "undeafen" => perm::MUTE,
                     "disconnect" => perm::DISCONNECT,
                     "move" => perm::MOVE,
                     _ => return err("Ação inválida"),
@@ -2690,6 +2739,27 @@ impl Hub {
                         drop(s);
                         app.audit(
                             crate::audit::Entry::new(&guild_id, if on { "voice.mute" } else { "voice.unmute" }, &user.id)
+                                .target(&target.user.id)
+                                .channel(&channel_id),
+                        );
+                    }
+                    "deafen" | "undeafen" => {
+                        let on = action == "deafen";
+                        let mut s = self.state.lock().unwrap();
+                        let Some(p) = s.voice.get_mut(&channel_id).and_then(|l| l.iter_mut().find(|p| p.peer_id == target_peer)) else {
+                            return err("A pessoa não está mais no canal de voz");
+                        };
+                        p.server_deafened = on;
+                        let p = p.clone();
+                        let msg = event("voice:peer-state", &p);
+                        for other in s.voice.get(&channel_id).into_iter().flatten().filter(|o| o.peer_id != target_peer) {
+                            Self::send_to(&s, &other.peer_id, msg.clone());
+                        }
+                        Self::send_to(&s, &target_peer, event("voice:server-deafen", json!({ "deafened": on, "by": by })));
+                        Self::broadcast_voice_channel(&s, &p, &channel_id);
+                        drop(s);
+                        app.audit(
+                            crate::audit::Entry::new(&guild_id, if on { "voice.deafen" } else { "voice.undeafen" }, &user.id)
                                 .target(&target.user.id)
                                 .channel(&channel_id),
                         );
@@ -3087,6 +3157,7 @@ mod tests {
             camera_stream_id: None,
             screen_stream_id: None,
             server_muted: false,
+            server_deafened: false,
             joined_at: 1,
             was: None,
             away: false,
@@ -3137,6 +3208,7 @@ mod tests {
             camera_stream_id: None,
             screen_stream_id: None,
             server_muted: false,
+            server_deafened: false,
             joined_at: 1,
             was: None,
             away: false,
@@ -3293,6 +3365,7 @@ mod tests {
             camera_stream_id: None,
             screen_stream_id: None,
             server_muted: false,
+            server_deafened: false,
             joined_at: 1,
             was: None,
             away,
@@ -3362,6 +3435,7 @@ mod tests {
             camera_stream_id: None,
             screen_stream_id: None,
             server_muted: false,
+            server_deafened: false,
             joined_at: 1,
             was: None,
             away: false,

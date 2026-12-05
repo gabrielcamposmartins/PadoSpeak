@@ -2,7 +2,7 @@
 // para mim / para todos, mutar os efeitos sonoros, mover de canal e desconectar, e arrastar alguém para outro canal de voz.
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { MessageSquare, UserRound, VolumeX, MicOff, ArrowRightLeft, PhoneOff, Volume2, Check, Music2 } from 'lucide-react';
+import { HeadphoneOff, MessageSquare, UserRound, VolumeX, MicOff, ArrowRightLeft, PhoneOff, Volume2, Check, Music2 } from 'lucide-react';
 import { useStore, usePerms } from '../store.js';
 import Avatar, { UserName, usePresence, STATUS_INFO } from './Avatar.jsx';
 import { FormattedText, Floating } from './Emotes.jsx';
@@ -130,6 +130,11 @@ export function VoiceMemberMenu({ x, y, p, channelId, guildId, onClose }) {
       {guildId && perms.mute && (
         <Item icon={MicOff} checked={Boolean(p.serverMuted)} onClick={act(() => st.moderateVoice(p.peerId, p.serverMuted ? 'unmute' : 'mute'))}>
           Silenciar para todos
+        </Item>
+      )}
+      {guildId && perms.mute && (
+        <Item icon={HeadphoneOff} checked={Boolean(p.serverDeafened)} onClick={act(() => st.moderateVoice(p.peerId, p.serverDeafened ? 'undeafen' : 'deafen'))}>
+          Ensurdecer para todos
         </Item>
       )}
       {guildId && perms.move && others.length > 0 && (

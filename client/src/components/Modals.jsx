@@ -4,6 +4,7 @@ import {
   TriangleAlert,
   Volume2,
   MessageSquare,
+  MessagesSquare,
   Phone,
   UserPlus,
   UserMinus,
@@ -105,7 +106,7 @@ import { plain, visibleLength } from '../lib/text.js';
 import changelogMd from '../changelog.md?raw';
 import { useLoginLock, LoginLock } from './LoginLock.jsx';
 import { GuestNotice, UpgradeForm } from './GuestEntry.jsx';
-import { GuildVoiceAgent } from './VoiceAgent.jsx';
+import { GuildVoiceAgent, GuildTriggers, GuildAgentLog, GuildMusicVoice, AgentHeardModal } from './VoiceAgent.jsx';
 import { SURFACES } from '../lib/palettes.js';
 import {
   HOTKEY_ACTIONS,
@@ -124,6 +125,7 @@ import {
 import { isTouch as touchDevice, currentLayout } from '../lib/layout.js';
 
 const TITLES = {
+  agentHeard: 'O que o assistente ouviu',
   profile: 'Perfil',
   editProfile: 'Meu perfil',
   newDm: 'Nova conversa',
@@ -3995,6 +3997,9 @@ const GS_TABS = [
   ['notificacoes', 'Notificações', Bell, false],
   ['arquivos', 'Arquivos', FolderOpen, true],
   ['registro', 'Registro', ScrollText, true],
+  ['sons', 'Sons e gatilhos', Volume2, true],
+  ['assistente', 'Assistente', Sparkles, true],
+  ['assistente-registro', 'Registro do assistente', MessagesSquare, true],
 ];
 
 function GuildSettingsModal({ guildId, tab: startTab }) {
@@ -4004,6 +4009,7 @@ function GuildSettingsModal({ guildId, tab: startTab }) {
   const [tab, setTab] = useState(startTab || 'geral');
   const [name, setName] = useState(guild?.name || '');
   const [busy, setBusy] = useState(false);
+  const agentOn = useStore((s) => s.config?.agent === true);
   const iconInput = useRef(null);
   const st = useStore.getState();
   if (!guild) return null;
@@ -4022,7 +4028,7 @@ function GuildSettingsModal({ guildId, tab: startTab }) {
     e.target.value = '';
     if (file) run(async () => st.uploadGuildIcon(guildId, await prepareAvatar(file)));
   };
-  const tabs = GS_TABS.filter(([, , , admin]) => !admin || perms.admin);
+  const tabs = GS_TABS.filter(([id, , , admin]) => (!admin || perms.admin) && (agentOn || !id.startsWith('assistente')));
   const current = tabs.find(([id]) => id === tab) || tabs[0];
   const myPerms = PERM_OPTIONS.filter((o) => perms[o.flag]);
   return (
@@ -4147,18 +4153,7 @@ function GuildSettingsModal({ guildId, tab: startTab }) {
                       <small className="check-hint">Toca para quem está no canal de origem e no de destino.</small>
                     </span>
                   </label>
-                  <label className="checkbox">
-                    <input
-                      type="checkbox"
-                      checked={guild.sounds !== false}
-                      onChange={(e) => run(() => st.updateGuild(guildId, { sounds: e.target.checked }))}
-                    />
-                    <span>
-                      Permitir sons rápidos nos canais de voz
-                      <small className="check-hint">Desligado, ninguém toca sons para os outros nos canais deste servidor.</small>
-                    </span>
-                  </label>
-                  <GuildVoiceAgent guildId={guildId} />
+
                 </>
               )}
               {!perms.admin && (
@@ -4200,13 +4195,41 @@ function GuildSettingsModal({ guildId, tab: startTab }) {
           {current[0] === 'notificacoes' && <GuildNotify guildId={guildId} />}
           {current[0] === 'arquivos' && <GuildFiles guildId={guildId} />}
           {current[0] === 'registro' && <GuildLog guildId={guildId} />}
+          {current[0] === 'sons' && (
+            <>
+              <div className="settings-sec">Sons rápidos</div>
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={guild.sounds !== false}
+                  onChange={(e) => run(() => st.updateGuild(guildId, { sounds: e.target.checked }))}
+                />
+                <span>
+                  Permitir sons rápidos nos canais de voz
+                  <small className="check-hint">Desligado, ninguém toca sons para os outros nos canais deste servidor.</small>
+                </span>
+              </label>
+              {agentOn ? (
+                <>
+                  <div className="settings-sec">Gatilhos falados</div>
+                  <GuildTriggers guildId={guildId} soundsOff={guild.sounds === false} />
+                  <div className="settings-sec">Músicas por voz</div>
+                  <GuildMusicVoice guildId={guildId} />
+                </>
+              ) : (
+                <p className="kv">Os gatilhos falados e o “toque &lt;música&gt;” precisam do módulo Assistente ligado no app.</p>
+              )}
+            </>
+          )}
+          {current[0] === 'assistente' && <GuildVoiceAgent guildId={guildId} />}
+          {current[0] === 'assistente-registro' && <GuildAgentLog guildId={guildId} />}
         </div>
       </div>
     </div>
   );
 }
 
-const SIZES = { diagnostics: 'wide', settings: 'settings', guildSettings: 'gs-window', changelog: 'wide', sounds: 'wide', roles: 'roles-window' };
+const SIZES = { agentHeard: 'wide', diagnostics: 'wide', settings: 'settings', guildSettings: 'gs-window', changelog: 'wide', sounds: 'wide', roles: 'roles-window' };
 
 /** Cargos do servidor (botão ao lado de Convidar): os cargos, quem tem cada um e as permissões que dão. */
 function RolesModal({ guildId }) {
@@ -4242,6 +4265,7 @@ const MODALS = {
   callInvite: CallInviteModal,
   roles: RolesModal,
   poll: PollModal,
+  agentHeard: AgentHeardModal,
 };
 
 export default function Modals() {

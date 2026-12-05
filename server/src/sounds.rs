@@ -347,6 +347,11 @@ pub async fn owned(app: &App, user_id: &str, sound_id: &str) -> Option<Sound> {
         .flatten()
 }
 
+/// Um som pelo id, de quem for (os sons por palavra falada do servidor: veja `crate::voice_agent`).
+pub async fn by_id(app: &App, sound_id: &str) -> Option<Sound> {
+    app.db.query_one(&format!("SELECT {COLS} FROM sounds WHERE id = ?1"), [sound_id], from_row).await.ok().flatten()
+}
+
 /// Um administrador silenciou os sons rápidos desta pessoa no servidor?
 pub async fn muted_in_guild(app: &App, guild_id: &str, user_id: &str) -> bool {
     app.db

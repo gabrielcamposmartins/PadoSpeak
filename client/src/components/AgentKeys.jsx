@@ -740,7 +740,8 @@ function AppSearch({ info, canEdit, busy, run, api }) {
   const current = s.engines.find((x) => x.id === s.engine);
   const stored = s.keys?.[engine];
   const changed = engine !== s.engine || key.trim() || (e.url && base.trim() !== (s.base || ''));
-  const missing = (e.keyed && !key.trim() && !stored) || (e.url && !base.trim());
+  // o SearXNG sem endereço usa o do nó de mídia
+  const missing = (e.keyed && !key.trim() && !stored) || (e.url && !base.trim() && !s.node);
   const off = !canEdit || busy;
   const save = () =>
     run(
@@ -791,7 +792,14 @@ function AppSearch({ info, canEdit, busy, run, api }) {
         {e.url && (
           <label className="agent-key-field grow">
             <span>Endereço</span>
-            <input value={base} onChange={(ev) => setBase(ev.target.value)} placeholder="https://busca.exemplo.com" disabled={off} inputMode="url" spellCheck={false} />
+            <input
+              value={base}
+              onChange={(ev) => setBase(ev.target.value)}
+              placeholder={s.node ? `vazio: o do nó “${s.node}”` : 'https://busca.exemplo.com'}
+              disabled={off}
+              inputMode="url"
+              spellCheck={false}
+            />
           </label>
         )}
         {canEdit && (
@@ -814,6 +822,11 @@ function AppSearch({ info, canEdit, busy, run, api }) {
         <small className="kv">
           {s.device ? 'Neste app do Windows, pela internet deste computador. ' : ''}
           {s.node ? `Para quem não está no app do Windows: pelo nó de mídia “${s.node}”.` : 'Nenhum nó de mídia ligado agora: quem não está no app do Windows pesquisa por este servidor.'}
+        </small>
+      )}
+      {engine === 'searxng' && !base.trim() && (
+        <small className="kv">
+          {s.node ? `Sem endereço: pelo SearXNG do nó de mídia “${s.node}” (na máquina dele).` : 'Sem endereço, a pesquisa vai pelo SearXNG de um nó de mídia, e nenhum está ligado agora.'}
         </small>
       )}
       {engine === s.engine && s.blocked && (

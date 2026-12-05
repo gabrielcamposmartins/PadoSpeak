@@ -238,7 +238,7 @@ function Tile({ tile, focused, pinned, grid, onFocus }) {
         <VoiceMemberMenu
           x={menu.x}
           y={menu.y}
-          p={{ peerId: tile.self ? voice.selfId : tile.peerId, user: tile.user, serverMuted: tile.serverMuted }}
+          p={{ peerId: tile.self ? voice.selfId : tile.peerId, user: tile.user, serverMuted: tile.serverMuted, serverDeafened: tile.serverDeafened }}
           channelId={voice.channelId}
           guildId={voice.dm ? null : voice.guildId}
           onClose={() => setMenu(null)}
@@ -308,6 +308,7 @@ function Tile({ tile, focused, pinned, grid, onFocus }) {
       )}
       <span className="tag">
         {tile.serverMuted && <MicOff size={13} className="server-muted" aria-label="silenciado para todos" />}
+        {tile.serverDeafened && <HeadphoneOff size={13} className="server-muted" aria-label="ensurdecido para todos" />}
         {tile.localMuted && <VolumeX size={13} aria-label="silenciado para você" />}
         {tile.trouble && <WifiOff size={13} className="server-muted" aria-label="sem conexão de voz com você" />}
         {tile.muted && !tile.serverMuted && <MicOff size={13} />}
@@ -530,6 +531,7 @@ export default function VoiceView({ channel, variant }) {
       speaking: voice.speaking.me,
       muted: muted || deafened,
       serverMuted: voice.serverMuted,
+      serverDeafened: voice.serverDeafened,
       live: Boolean(voice.localScreen),
       hand: voice.hand,
     });
@@ -560,6 +562,7 @@ export default function VoiceView({ channel, variant }) {
         speaking: voice.speaking[p.peerId],
         muted: p.muted || p.deafened,
         serverMuted: p.serverMuted,
+        serverDeafened: p.serverDeafened,
         localMuted: p.localMuted,
         volume: p.volume,
         live: Boolean(p.screenAnnounced),

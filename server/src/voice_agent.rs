@@ -26,7 +26,7 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -52,6 +52,9 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/agent/voice/listen", get(listen))
         .route("/api/agent/voice/speech/{id}", get(speech))
         .route("/api/agent/voice/guilds/{id}", get(guild_get).put(guild_put))
+        .route("/api/agent/voice/guilds/{id}/log", get(log_get).delete(log_clear))
+        .route("/api/agent/voice/guilds/{id}/heard", get(heard_get))
+        .route("/api/agent/voice/guilds/{id}/log/{entry}", axum::routing::delete(log_remove))
         .route("/api/agent/voice/channels/{id}/pause", axum::routing::put(channel_pause))
         .route("/api/admin/agent/voice", get(admin_get).put(admin_put))
 }
@@ -71,11 +74,178 @@ pub struct GuildVoice {
     pub blocked: Vec<String>,
     /// O administrador que ligou o assistente do servidor: o assistente (a chave) dele vale quando o dono não tem.
     pub keeper: Option<String>,
+    /// Filtro de palavrões: com ele ligado, um pedido com uma palavra de `banned` nem chega ao modelo.
+    pub filter: bool,
+    /// As palavras do filtro (minúsculas, sem acento; `*` no fim vale para o começo da palavra: "fod*").
+    pub banned: Vec<String>,
+    /// Sons por palavra falada: quem está na chamada fala a palavra e o som toca para todos (sem precisar da palavra
+    /// de ativação).
+    pub triggers: Vec<Trigger>,
+    /// Músicas por voz: "toque <música>" no começo da fala busca a música (sem LLM, `crate::music::search`) e põe a
+    /// primeira na fila. Ligado por padrão (vale só para quem pode pôr músicas).
+    pub music_voice: bool,
+    /// As palavras que pedem uma música, cada uma com o idioma da busca ("toque" em português, "play" em inglês).
+    pub music_words: Vec<MusicWord>,
 }
+
+/// Uma palavra que pede música por voz e o idioma da busca (`pt` ou `en`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicWord {
+    pub word: String,
+    pub lang: String,
+}
+
+fn default_music_words() -> Vec<MusicWord> {
+    [("toque", "pt"), ("toca", "pt"), ("play", "en")].iter().map(|(w, l)| MusicWord { word: w.to_string(), lang: l.to_string() }).collect()
+}
+
+/// Um gatilho falado: a frase que, falada na chamada, dispara um evento (tocar um som, pausar a música…), com os
+/// argumentos do evento (o som, a música…). Veja `EVENTS`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Trigger {
+    pub word: String,
+    #[serde(default = "default_event")]
+    pub event: String,
+    #[serde(default)]
+    pub args: BTreeMap<String, String>,
+    /// O formato antigo (só sons por palavra): vira `args.sound` ao ler (`Trigger::upgrade`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound_id: Option<String>,
+}
+
+fn default_event() -> String {
+    "play_sound".into()
+}
+
+impl Trigger {
+    pub fn arg(&self, key: &str) -> Option<&str> {
+        self.args.get(key).map(String::as_str).filter(|v| !v.is_empty())
+    }
+
+    /// Os gatilhos guardados no formato antigo (`soundId`) viram "tocar um som".
+    pub fn upgrade(mut self) -> Self {
+        if let Some(id) = self.sound_id.take() {
+            self.args.entry("sound".into()).or_insert(id);
+        }
+        self
+    }
+}
+
+/// Um argumento de um evento: `sound` (um dos sons rápidos de quem cadastra), `text` (texto livre) ou `choice` (uma
+/// das opções).
+pub struct EventArg {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub kind: &'static str,
+    pub options: &'static [(&'static str, &'static str)],
+}
+
+/// Um evento que um gatilho falado pode disparar (com as permissões de quem falou).
+pub struct EventDef {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub group: &'static str,
+    pub args: &'static [EventArg],
+}
+
+const NO_ARGS: &[EventArg] = &[];
+const ON_OFF: &[(&str, &str)] = &[("on", "Ligar"), ("off", "Desligar")];
+
+pub const EVENTS: &[EventDef] = &[
+    EventDef { id: "play_sound", label: "Tocar um som", group: "Sons", args: &[EventArg { key: "sound", label: "Som", kind: "sound", options: &[] }] },
+    EventDef { id: "play_song", label: "Pôr uma música na fila", group: "Música", args: &[EventArg { key: "song", label: "Música (nome ou link)", kind: "text", options: &[] }] },
+    EventDef { id: "pause_song", label: "Pausar a música", group: "Música", args: NO_ARGS },
+    EventDef { id: "resume_song", label: "Continuar a música", group: "Música", args: NO_ARGS },
+    EventDef { id: "skip_song", label: "Pular para a próxima música", group: "Música", args: NO_ARGS },
+    EventDef { id: "previous_song", label: "Voltar para a música anterior", group: "Música", args: NO_ARGS },
+    EventDef { id: "restart_song", label: "Recomeçar a música", group: "Música", args: NO_ARGS },
+    EventDef { id: "shuffle_queue", label: "Embaralhar a fila", group: "Música", args: NO_ARGS },
+    EventDef { id: "clear_queue", label: "Limpar a fila", group: "Música", args: NO_ARGS },
+    EventDef { id: "assistant_pause", label: "Pausar o assistente para todos", group: "Assistente", args: NO_ARGS },
+    EventDef { id: "assistant_resume", label: "Voltar o assistente para todos", group: "Assistente", args: NO_ARGS },
+    EventDef {
+        id: "assistant_auto",
+        label: "Modo automático do assistente",
+        group: "Assistente",
+        args: &[EventArg { key: "state", label: "Modo automático", kind: "choice", options: ON_OFF }],
+    },
+];
+
+pub fn event_def(id: &str) -> Option<&'static EventDef> {
+    EVENTS.iter().find(|e| e.id == id)
+}
+
+/// O catálogo de eventos, para a tela de gatilhos.
+fn events_view() -> Value {
+    Value::Array(
+        EVENTS
+            .iter()
+            .map(|e| {
+                let args: Vec<Value> = e
+                    .args
+                    .iter()
+                    .map(|a| json!({ "key": a.key, "label": a.label, "kind": a.kind, "options": a.options.iter().map(|(v, l)| json!({ "value": v, "label": l })).collect::<Vec<_>>() }))
+                    .collect();
+                json!({ "id": e.id, "label": e.label, "group": e.group, "args": args })
+            })
+            .collect(),
+    )
+}
+
+/// O evento de um gatilho em palavras ("Pausar a música", "Pôr uma música na fila: Evidências").
+pub fn event_label(t: &Trigger) -> String {
+    let Some(def) = event_def(&t.event) else { return t.event.clone() };
+    let args: Vec<String> = def
+        .args
+        .iter()
+        .filter(|a| a.kind != "sound")
+        .filter_map(|a| {
+            let v = t.arg(a.key)?;
+            Some(a.options.iter().find(|(o, _)| *o == v).map(|(_, l)| l.to_string()).unwrap_or_else(|| v.to_string()))
+        })
+        .collect();
+    if args.is_empty() { def.label.to_string() } else { format!("{}: {}", def.label, args.join(", ")) }
+}
+
+/// A operação da música de cada evento de controle (o mesmo caminho dos botões da aba Música).
+fn music_op(event: &str) -> Option<&'static str> {
+    Some(match event {
+        "pause_song" => "music:pause",
+        "resume_song" => "music:resume",
+        "skip_song" => "music:skip",
+        "previous_song" => "music:previous",
+        "restart_song" => "music:restart",
+        "shuffle_queue" => "music:shuffle",
+        "clear_queue" => "music:clear",
+        _ => return None,
+    })
+}
+
+/// Palavras de baixo calão de partida (o administrador muda a lista à vontade).
+pub const DEFAULT_BANNED: [&str; 34] = [
+    "porra", "caralho", "krl", "crl", "merda", "bosta", "puta", "puto", "putaria", "pqp", "fdp", "vsf", "tnc", "fod*",
+    "buceta", "boceta", "xoxota", "piroca", "pica", "rola", "cu", "cuzao", "arrombad*", "viado", "desgracad*",
+    "filho da puta", "vai se foder", "vai tomar no cu", "cacete", "otario", "babaca", "vagabund*", "vadia", "corno",
+];
+
 
 impl Default for GuildVoice {
     fn default() -> Self {
-        Self { enabled: false, text: false, word: DEFAULT_WORD.into(), auto: false, blocked: Vec::new(), keeper: None }
+        Self {
+            enabled: false,
+            text: false,
+            word: DEFAULT_WORD.into(),
+            auto: false,
+            blocked: Vec::new(),
+            keeper: None,
+            filter: true,
+            banned: DEFAULT_BANNED.iter().map(|w| w.to_string()).collect(),
+            triggers: Vec::new(),
+            music_voice: true,
+            music_words: default_music_words(),
+        }
     }
 }
 
@@ -83,6 +253,173 @@ impl GuildVoice {
     pub fn blocks(&self, user_id: &str) -> bool {
         self.blocked.iter().any(|b| b == user_id)
     }
+
+    /// As palavras que um gatilho não pode usar: a de ativação (e "assistente") e as de música.
+    pub fn reserved(&self) -> Vec<String> {
+        let mut out = vec![normalize(&self.word)];
+        for w in std::iter::once(DEFAULT_WORD.to_string()).chain(self.music_words.iter().map(|m| normalize(&m.word))) {
+            if !out.contains(&w) {
+                out.push(w);
+            }
+        }
+        out
+    }
+
+    /// A palavra do filtro que apareceu no pedido (com o filtro ligado).
+    pub fn banned_in(&self, text: &str) -> Option<String> {
+        if self.filter {
+            banned_in(text, &self.banned)
+        } else {
+            None
+        }
+    }
+}
+
+/// A primeira palavra (ou expressão) da lista que aparece no texto, sem ligar para maiúsculas, acentos e pontuação.
+/// `*` no fim de uma palavra vale para qualquer palavra que comece assim.
+pub fn banned_in(text: &str, list: &[String]) -> Option<String> {
+    let words: Vec<String> = normalize(text).split(' ').filter(|w| !w.is_empty()).map(str::to_string).collect();
+    for entry in list {
+        let parts: Vec<String> = entry.split_whitespace().map(|p| {
+            let star = p.ends_with('*');
+            let n = normalize(p.trim_end_matches('*'));
+            if star { format!("{n}*") } else { n }
+        }).filter(|p| !p.is_empty() && p != "*").collect();
+        if parts.is_empty() || parts.len() > words.len() {
+            continue;
+        }
+        let fits = |w: &str, p: &str| match p.strip_suffix('*') {
+            Some(prefix) => w.starts_with(prefix),
+            None => w == p,
+        };
+        if (0..=words.len() - parts.len()).any(|i| parts.iter().enumerate().all(|(j, p)| fits(&words[i + j], p))) {
+            return Some(entry.clone());
+        }
+    }
+    None
+}
+
+/// Os gatilhos cuja frase aparece na fala (cada um uma vez), igual ou com o mesmo som (o reconhecimento de voz escreve
+/// como ouviu: veja `sounds_like`).
+pub fn trigger_hits<'a>(text: &str, triggers: &'a [Trigger]) -> Vec<&'a Trigger> {
+    let words: Vec<String> = normalize(text).split(' ').filter(|w| !w.is_empty()).map(str::to_string).collect();
+    let like: Vec<String> = words.iter().map(|w| sounds_like(w)).collect();
+    triggers
+        .iter()
+        .filter(|t| {
+            let parts: Vec<String> = normalize(&t.word).split(' ').filter(|w| !w.is_empty()).map(str::to_string).collect();
+            let parts_like: Vec<String> = parts.iter().map(|w| sounds_like(w)).collect();
+            !parts.is_empty()
+                && parts.len() <= words.len()
+                && (0..=words.len() - parts.len()).any(|i| (0..parts.len()).all(|j| words[i + j] == parts[j] || like[i + j] == parts_like[j]))
+        })
+        .collect()
+}
+
+/// A frase de um gatilho: de 2 a 40 letras (pode ter espaço), sem a palavra de ativação nem as de música.
+fn clean_trigger(w: &str, g: &GuildVoice) -> Result<String, ApiError> {
+    let n = normalize(w);
+    let len = n.chars().count();
+    if !(2..=40).contains(&len) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "A frase de um gatilho precisa ter de 2 a 40 letras"));
+    }
+    let reserved = g.reserved();
+    if reserved.contains(&n) || n.split(' ').any(|p| reserved.iter().any(|r| r == p)) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("“{n}” usa uma palavra reservada (a palavra de ativação ou uma de música, como toque/play): escolha outra frase"),
+        ));
+    }
+    // guarda como foi escrita (com acento, em minúsculas); o reconhecimento compara sem acento
+    let shown: String = w.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let shown = shown.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+    Ok(if normalize(&shown) == n { shown } else { n })
+}
+
+/// Uma palavra de música por voz: de 2 a 24 letras, sem ser a de ativação, uma de controle ou a de um som.
+fn clean_music_word(w: &str, g: &GuildVoice) -> Result<String, ApiError> {
+    let n = normalize(w);
+    if !(2..=24).contains(&n.chars().count()) || !n.chars().all(|c| c.is_alphabetic() || c == ' ') {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "A palavra de música precisa ter de 2 a 24 letras"));
+    }
+    if n == normalize(&g.word) || n == DEFAULT_WORD || g.triggers.iter().any(|t| normalize(&t.word) == n || normalize(&t.word).split(' ').any(|p| p == n)) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("“{n}” já é usada (palavra de ativação ou de um gatilho)")));
+    }
+    Ok(n)
+}
+
+/// Como a palavra soa (aproximado, para o português e o inglês falados): o reconhecimento de voz escreve "toque" como
+/// "toki" ou "toky", e "play" como "plei". Já vem sem acento (`normalize`).
+pub fn sounds_like(word: &str) -> String {
+    let mut w = word.replace("ay", "ei").replace("ey", "ei").replace("ph", "f").replace("ch", "x").replace("sh", "x");
+    w = w.replace("qu", "k").replace("ck", "k").replace('y', "i").replace('w', "u");
+    // c antes de a, o, u soa k; "ke" e "ki" no fim
+    let chars: Vec<char> = w.chars().collect();
+    let mut out = String::new();
+    for (i, c) in chars.iter().enumerate() {
+        let next = chars.get(i + 1).copied();
+        match c {
+            'c' if !matches!(next, Some('e') | Some('i')) => out.push('k'),
+            'q' => out.push('k'),
+            _ => out.push(*c),
+        }
+    }
+    // o "e" (e o "o") do fim soam "i" (e "u") no português falado
+    if out.len() > 2 {
+        if out.ends_with('e') {
+            out.pop();
+            out.push('i');
+        } else if out.ends_with('o') {
+            out.pop();
+            out.push('u');
+        }
+    }
+    // letras dobradas soam como uma
+    let mut dedup = String::new();
+    for c in out.chars() {
+        if !dedup.ends_with(c) {
+            dedup.push(c);
+        }
+    }
+    dedup
+}
+
+/// Um pedido de música na fala: "toque evidências" → `("evidências", "pt")`. Só vale no começo da fala (ou logo
+/// depois da palavra de ativação) e com o nome da música depois da palavra. A palavra de música vale pelo som (o
+/// reconhecimento de voz escreve "toki" para "toque"; veja `sounds_like`).
+pub fn music_request(text: &str, words: &[MusicWord], wake: &str) -> Option<(String, String)> {
+    let orig: Vec<&str> = text.split_whitespace().collect();
+    let norm: Vec<String> = orig.iter().map(|w| normalize(w)).collect();
+    // as palavras só de pontuação somem no normalize: anda pelos índices das que sobram
+    let idx: Vec<usize> = (0..orig.len()).filter(|&i| !norm[i].is_empty()).collect();
+    let starts = |at: usize, phrase: &str| -> Option<usize> {
+        let p: Vec<String> = normalize(phrase).split(' ').filter(|x| !x.is_empty()).map(str::to_string).collect();
+        if p.is_empty() || at + p.len() > idx.len() {
+            return None;
+        }
+        (0..p.len()).all(|j| norm[idx[at + j]] == p[j]).then_some(at + p.len())
+    };
+    // a palavra de música: igual ou com o mesmo som
+    let starts_like = |at: usize, phrase: &str| -> Option<usize> {
+        let p: Vec<String> = normalize(phrase).split(' ').filter(|x| !x.is_empty()).map(sounds_like).collect();
+        if p.is_empty() || at + p.len() > idx.len() {
+            return None;
+        }
+        (0..p.len()).all(|j| sounds_like(&norm[idx[at + j]]) == p[j]).then_some(at + p.len())
+    };
+    let first = starts(0, wake).unwrap_or(0);
+    for m in words {
+        if let Some(next) = starts(first, &m.word).or_else(|| starts_like(first, &m.word)) {
+            let Some(&from) = idx.get(next) else { return None };
+            let rest = orig[from..].join(" ");
+            let rest = rest.trim_matches(|c: char| !c.is_alphanumeric()).to_string();
+            if normalize(&rest).is_empty() {
+                return None;
+            }
+            return Some((rest, if m.lang == "en" { "en".into() } else { "pt".into() }));
+        }
+    }
+    None
 }
 
 fn guild_key(id: &str) -> String {
@@ -91,7 +428,20 @@ fn guild_key(id: &str) -> String {
 
 pub async fn guild_settings(app: &App, guild_id: &str) -> GuildVoice {
     let raw = app.db.get_setting(&guild_key(guild_id)).await.ok().flatten();
-    raw.and_then(|r| serde_json::from_str::<GuildVoice>(&r).ok()).unwrap_or_default()
+    let mut g = raw.and_then(|r| serde_json::from_str::<GuildVoice>(&r).ok()).unwrap_or_default();
+    g.triggers = std::mem::take(&mut g.triggers).into_iter().map(Trigger::upgrade).collect();
+    g
+}
+
+/// Guarda os ajustes do servidor e avisa os membros.
+async fn store_settings(app: &App, id: &str, g: &GuildVoice) -> Result<(), ApiError> {
+    app.db.set_setting(&guild_key(id), &serde_json::to_string(g).unwrap_or_default()).await?;
+    app.hub.to_guild(
+        id,
+        "agent:voice",
+        json!({ "guildId": id, "enabled": g.enabled, "text": g.text, "word": g.word, "auto": g.auto, "blocked": g.blocked, "triggers": g.triggers.len(), "musicVoice": g.music_voice }),
+    );
+    Ok(())
 }
 
 /// A palavra de ativação: de 2 a 24 letras (pode ter espaço, como "ei pado").
@@ -382,6 +732,15 @@ async fn guild_view(app: &App, guild_id: &str, me: &User) -> Value {
             }
         }
     }
+    // os sons por palavra (com o nome e o ícone de cada som, para a lista nas configurações)
+    let mut triggers = Vec::new();
+    for t in &g.triggers {
+        let sound = match t.arg("sound") {
+            Some(id) => crate::sounds::by_id(app, id).await,
+            None => None,
+        };
+        triggers.push(json!({ "word": t.word, "event": t.event, "args": t.args, "label": event_label(t), "sound": sound }));
+    }
     json!({
         "enabled": g.enabled,
         "text": g.text,
@@ -389,6 +748,14 @@ async fn guild_view(app: &App, guild_id: &str, me: &User) -> Value {
         "auto": g.auto,
         "admin": admin,
         "blocked": blocked,
+        "filter": g.filter,
+        "banned": if admin { json!(g.banned) } else { json!([]) },
+        "triggers": triggers,
+        "triggerCount": g.triggers.len(),
+        "events": events_view(),
+        "reserved": g.reserved(),
+        "musicVoice": g.music_voice,
+        "musicWords": g.music_words,
         "blockedMe": g.blocks(&me.id),
         "keeper": ready.as_ref().ok().map(|(k, _)| crate::models::plain_text(&k.display_name)),
         "available": voice_models::route(app).is_some(),
@@ -406,6 +773,7 @@ async fn guild_get(State(app): AppState, AuthUser(me, _): AuthUser, Path(id): Pa
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GuildBody {
     enabled: Option<bool>,
     text: Option<bool>,
@@ -413,6 +781,14 @@ struct GuildBody {
     auto: Option<bool>,
     /// A lista de bloqueio inteira (ids).
     blocked: Option<Vec<String>>,
+    filter: Option<bool>,
+    /// A lista de palavras do filtro inteira.
+    banned: Option<Vec<String>>,
+    /// A lista de sons por palavra inteira.
+    triggers: Option<Vec<Trigger>>,
+    music_voice: Option<bool>,
+    /// A lista de palavras de música inteira.
+    music_words: Option<Vec<MusicWord>>,
 }
 
 /// `PUT /api/agent/voice/guilds/{id}`: só administradores do servidor.
@@ -444,10 +820,94 @@ async fn guild_put(State(app): AppState, AuthUser(me, _): AuthUser, Path(id): Pa
         g.blocked = keep;
     }
     if let Some(w) = body.word.as_deref() {
-        g.word = clean_word(w)?;
+        let w = clean_word(w)?;
+        if g.triggers.iter().any(|t| normalize(&t.word).split(' ').any(|p| p == normalize(&w)) || normalize(&t.word) == normalize(&w)) {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "Já existe um som com essa palavra: tire o som ou escolha outra palavra de ativação"));
+        }
+        if g.music_words.iter().any(|m| normalize(&m.word) == normalize(&w)) {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "Essa palavra pede música por voz: escolha outra palavra de ativação"));
+        }
+        g.word = w;
     }
-    app.db.set_setting(&guild_key(&id), &serde_json::to_string(&g).unwrap_or_default()).await?;
-    app.hub.to_guild(&id, "agent:voice", json!({ "guildId": id, "enabled": g.enabled, "text": g.text, "word": g.word, "auto": g.auto, "blocked": g.blocked }));
+    if let Some(on) = body.music_voice {
+        g.music_voice = on;
+    }
+    if let Some(list) = body.music_words {
+        if list.len() > 10 {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "No máximo 10 palavras de música"));
+        }
+        let mut keep: Vec<MusicWord> = Vec::new();
+        for m in list {
+            let word = clean_music_word(&m.word, &g)?;
+            if keep.iter().any(|k| k.word == word) {
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("A palavra “{word}” está repetida")));
+            }
+            keep.push(MusicWord { word, lang: if m.lang == "en" { "en".into() } else { "pt".into() } });
+        }
+        g.music_words = keep;
+    }
+    if let Some(on) = body.filter {
+        g.filter = on;
+    }
+    if let Some(list) = body.banned {
+        let mut keep: Vec<String> = Vec::new();
+        for w in list.into_iter().take(500) {
+            let star = w.trim().ends_with('*');
+            let n = normalize(w.trim().trim_end_matches('*'));
+            if n.is_empty() || n.chars().count() > 40 {
+                continue;
+            }
+            let n = if star { format!("{n}*") } else { n };
+            if !keep.contains(&n) {
+                keep.push(n);
+            }
+        }
+        g.banned = keep;
+    }
+    if let Some(list) = body.triggers {
+        let mut keep: Vec<Trigger> = Vec::new();
+        for t in list.into_iter().take(100) {
+            let t = t.upgrade();
+            let word = clean_trigger(&t.word, &g)?;
+            if keep.iter().any(|k| normalize(&k.word) == normalize(&word)) {
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("A frase “{word}” está em dois gatilhos")));
+            }
+            let def = event_def(&t.event).ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "Escolha um evento da lista"))?;
+            let mut args = BTreeMap::new();
+            for a in def.args {
+                let v = t.arg(a.key).map(str::trim).unwrap_or_default().to_string();
+                let bad = |m: String| ApiError::new(StatusCode::BAD_REQUEST, m);
+                match a.kind {
+                    "sound" => {
+                        // um som que já estava num gatilho continua (mesmo de outro administrador); um novo, só dos
+                        // sons de quem muda
+                        let known = g.triggers.iter().any(|o| o.arg("sound") == Some(v.as_str()));
+                        let ok = match crate::sounds::by_id(&app, &v).await {
+                            Some(sound) => known || sound.owner_id == me.id,
+                            None => false,
+                        };
+                        if !ok {
+                            return Err(bad(format!("“{word}”: escolha um dos seus sons (Sons rápidos)")));
+                        }
+                    }
+                    "choice" => {
+                        if !a.options.iter().any(|(o, _)| *o == v) {
+                            return Err(bad(format!("“{word}”: escolha uma opção em {}", a.label.to_lowercase())));
+                        }
+                    }
+                    _ => {
+                        if v.is_empty() || v.chars().count() > 200 {
+                            return Err(bad(format!("“{word}”: preencha {} (até 200 letras)", a.label.to_lowercase())));
+                        }
+                    }
+                }
+                args.insert(a.key.to_string(), v);
+            }
+            keep.push(Trigger { word, event: def.id.to_string(), args, sound_id: None });
+        }
+        g.triggers = keep;
+    }
+    store_settings(&app, &id, &g).await?;
     Ok(Json(guild_view(&app, &id, &me).await))
 }
 
@@ -466,21 +926,147 @@ async fn channel_pause(State(app): AppState, AuthUser(me, _): AuthUser, Path(id)
     if !agent::server_owner(&app, &guild).await.is_some_and(|o| o.id == me.id) {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "Só o dono do servidor pausa o assistente para todos"));
     }
-    let by = crate::models::plain_text(&me.display_name);
+    set_paused(&app, &id, &me, body.paused);
+    Ok(Json(json!({ "paused": body.paused })))
+}
+
+/// Pausa (ou volta) o assistente para todos da chamada e avisa quem está nela.
+fn set_paused(app: &App, channel: &str, by: &User, paused: bool) {
+    let by = crate::models::plain_text(&by.display_name);
     {
         let mut m = PAUSED.lock().unwrap();
         let m = m.get_or_insert_with(HashMap::new);
-        if body.paused {
-            m.insert(id.clone(), by.clone());
+        if paused {
+            m.insert(channel.to_string(), by.clone());
         } else {
-            m.remove(&id);
+            m.remove(channel);
         }
     }
-    if body.paused {
-        FLOOR.lock().unwrap().get_or_insert_with(HashMap::new).remove(&id);
+    if paused {
+        FLOOR.lock().unwrap().get_or_insert_with(HashMap::new).remove(channel);
     }
-    app.hub.to_users(&app.hub.voice_user_ids(&id), "agent:voice-pause", json!({ "channelId": id, "paused": body.paused, "by": by }));
-    Ok(Json(json!({ "paused": body.paused })))
+    app.hub.to_users(&app.hub.voice_user_ids(channel), "agent:voice-pause", json!({ "channelId": channel, "paused": paused, "by": by }));
+}
+
+/* ------------------------------------------------------------------ registro das conversas */
+
+/// Quantas conversas cada servidor guarda (as mais antigas saem) e por quanto tempo.
+const LOG_KEEP: i64 = 2000;
+const LOG_DAYS: i64 = 90;
+
+/// Uma conversa com o assistente do servidor, para o registro.
+pub struct LogEntry<'a> {
+    pub guild_id: &'a str,
+    pub channel_id: &'a str,
+    pub user_id: &'a str,
+    /// `voice` (na chamada) ou `text` (@assistente).
+    pub source: &'a str,
+    pub question: &'a str,
+    pub answer: &'a str,
+    pub tools: &'a [Value],
+    /// `ok`, `error` ou `filtered` (uma palavra do filtro: o modelo nem foi chamado).
+    pub status: &'a str,
+    pub detail: Option<&'a str>,
+    pub ms: i64,
+}
+
+pub async fn log_interaction(app: &App, e: LogEntry<'_>) {
+    let clip = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = crate::now_ms();
+    let r = app
+        .db
+        .execute(
+            "INSERT INTO agent_server_log (id, guild_id, channel_id, user_id, source, question, answer, tools, status, detail, ms, created_at)              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            libsql::params![
+                id,
+                e.guild_id,
+                e.channel_id,
+                e.user_id,
+                e.source,
+                clip(e.question, 4000),
+                clip(e.answer, 8000),
+                serde_json::to_string(e.tools).unwrap_or_else(|_| "[]".into()),
+                e.status,
+                e.detail.map(|d| clip(d, 1000)),
+                e.ms,
+                now
+            ],
+        )
+        .await;
+    if let Err(err) = r {
+        eprintln!("registro do assistente do servidor: {err}");
+        return;
+    }
+    let _ = app
+        .db
+        .execute(
+            "DELETE FROM agent_server_log WHERE guild_id = ?1 AND (created_at < ?2 OR id IN              (SELECT id FROM agent_server_log WHERE guild_id = ?1 ORDER BY created_at DESC LIMIT -1 OFFSET ?3))",
+            libsql::params![e.guild_id, now - LOG_DAYS * 86_400_000, LOG_KEEP],
+        )
+        .await;
+    // só avisa que há conversa nova (sem o conteúdo): quem está com o registro aberto recarrega
+    app.hub.to_guild(e.guild_id, "agent:server-log", json!({ "guildId": e.guild_id }));
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    before: Option<i64>,
+    limit: Option<i64>,
+    /// `ok`, `error` ou `filtered`.
+    status: Option<String>,
+    user: Option<String>,
+}
+
+/// `GET /api/agent/voice/guilds/{id}/log`: as conversas com o assistente do servidor (as mais novas primeiro), para
+/// os administradores do servidor.
+async fn log_get(State(app): AppState, AuthUser(me, _): AuthUser, Path(id): Path<String>, Query(q): Query<LogQuery>) -> ApiResult<Json<Value>> {
+    require_perm(&app, &id, &me.id, perm::ADMIN, "Apenas administradores veem o registro do assistente").await?;
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let before = q.before.unwrap_or(i64::MAX);
+    let status = q.status.filter(|s| ["ok", "error", "filtered"].contains(&s.as_str())).unwrap_or_default();
+    let user = q.user.filter(|u| u.len() <= 128).unwrap_or_default();
+    let rows = app
+        .db
+        .query_all(
+            "SELECT l.id, l.channel_id, l.user_id, l.source, l.question, l.answer, l.tools, l.status, l.detail, l.ms, l.created_at,                     COALESCE(c.name, ''), COALESCE(u.display_name, ''), COALESCE(u.username, '')              FROM agent_server_log l LEFT JOIN channels c ON c.id = l.channel_id LEFT JOIN users u ON u.id = l.user_id              WHERE l.guild_id = ?1 AND l.created_at < ?2 AND (?3 = '' OR l.status = ?3) AND (?4 = '' OR l.user_id = ?4)              ORDER BY l.created_at DESC LIMIT ?5",
+            libsql::params![id.as_str(), before, status.as_str(), user.as_str(), limit],
+            |r| {
+                Ok(json!({
+                    "id": r.get::<String>(0)?,
+                    "channelId": r.get::<String>(1)?,
+                    "userId": r.get::<String>(2)?,
+                    "source": r.get::<String>(3)?,
+                    "question": r.get::<String>(4)?,
+                    "answer": r.get::<String>(5)?,
+                    "tools": serde_json::from_str::<Value>(&r.get::<String>(6)?).unwrap_or_else(|_| json!([])),
+                    "status": r.get::<String>(7)?,
+                    "detail": r.get::<Option<String>>(8)?,
+                    "ms": r.get::<i64>(9)?,
+                    "at": r.get::<i64>(10)?,
+                    "channelName": r.get::<String>(11)?,
+                    "user": { "displayName": r.get::<String>(12)?, "username": r.get::<String>(13)? },
+                }))
+            },
+        )
+        .await?;
+    let more = rows.len() as i64 == limit;
+    Ok(Json(json!({ "entries": rows, "more": more })))
+}
+
+/// `DELETE /api/agent/voice/guilds/{id}/log`: apaga o registro inteiro do servidor.
+async fn log_clear(State(app): AppState, AuthUser(me, _): AuthUser, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    require_perm(&app, &id, &me.id, perm::ADMIN, "Apenas administradores mexem no registro do assistente").await?;
+    app.db.execute("DELETE FROM agent_server_log WHERE guild_id = ?1", [id.as_str()]).await?;
+    app.audit(crate::audit::Entry::new(&id, "agent.log_clear", &me.id));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /api/agent/voice/guilds/{id}/log/{entry}`: apaga uma conversa do registro.
+async fn log_remove(State(app): AppState, AuthUser(me, _): AuthUser, Path((id, entry)): Path<(String, String)>) -> ApiResult<StatusCode> {
+    require_perm(&app, &id, &me.id, perm::ADMIN, "Apenas administradores mexem no registro do assistente").await?;
+    app.db.execute("DELETE FROM agent_server_log WHERE guild_id = ?1 AND id = ?2", [id.as_str(), entry.as_str()]).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn is_owner(me: &User) -> bool {
@@ -641,6 +1227,23 @@ enum Mode {
     Call { channel: String, guild: String, name: String },
 }
 
+/// O que a escuta da chamada faz para esta pessoa agora: levar pedidos ao assistente (`ask`), os gatilhos falados do
+/// servidor (`triggers()`) e as músicas por voz (`music`).
+struct CallAccess {
+    guild: String,
+    g: GuildVoice,
+    ask: bool,
+    /// Pede músicas por voz ("toque …"): ligado no servidor, módulo Música ligado e a pessoa pode pôr músicas.
+    music: bool,
+}
+
+impl CallAccess {
+    /// Os gatilhos falados valem para todos da chamada (cada evento confere as permissões de quem falou).
+    fn triggers(&self) -> Vec<Trigger> {
+        self.g.triggers.clone()
+    }
+}
+
 static SESSIONS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
 
 struct SessionSlot(String);
@@ -663,18 +1266,341 @@ impl Drop for SessionSlot {
     }
 }
 
-/// Pode ouvir esta pessoa nesta chamada agora? (o canal de voz de um servidor com o assistente ligado e o assistente
-/// do dono pronto)
-async fn call_ok(app: &App, user: &User, channel: &str) -> Option<(String, GuildVoice)> {
+/// Pode ouvir esta pessoa nesta chamada agora? Para o assistente: o canal de voz de um servidor com o assistente
+/// ligado, o assistente do dono pronto e a pessoa fora da lista de bloqueio. Para os sons por palavra: o servidor tem
+/// algum, os sons rápidos estão ligados nele e ninguém silenciou os sons desta pessoa.
+async fn call_access(app: &App, user: &User, channel: &str) -> Option<CallAccess> {
     let (ch, guild) = app.hub.voice_of_user(&user.id)?;
     if ch != channel || guild.is_empty() {
         return None;
     }
     let g = guild_settings(app, &guild).await;
-    if !g.enabled || g.blocks(&user.id) || agent::server_ready(app, &guild).await.is_err() {
-        return None;
+    let ask = agent::enabled(app).await && g.enabled && !g.blocks(&user.id) && agent::server_ready(app, &guild).await.is_ok();
+    let triggers = !g.triggers.is_empty();
+    let music = g.music_voice
+        && !g.music_words.is_empty()
+        && app.hub.modules().has(crate::modules::Module::Music)
+        && member_perms(app, &guild, &user.id).await.ok().flatten().is_some_and(|p| perm::has(p, perm::MUSIC_ADD));
+    (ask || triggers || music).then_some(CallAccess { guild, g, ask, music })
+}
+
+/* ------------------------------------------------------------------ músicas por voz */
+
+/// Um pedido de música por voz a cada tanto, por pessoa; o mesmo pedido de novo (o reconhecimento de voz repetindo
+/// a fala, ou a pessoa repetindo porque ainda não ouviu o aviso) só depois de um tempo maior.
+const MUSIC_EVERY_MS: i64 = 5_000;
+const MUSIC_SAME_MS: i64 = 30_000;
+static MUSIC_LAST: Mutex<Option<HashMap<String, (i64, String)>>> = Mutex::new(None);
+
+/// `Err(motivo)` quando o pedido fica de fora.
+fn music_allowed(user: &str, query: &str, now: i64) -> Result<(), &'static str> {
+    let q = normalize(query);
+    let mut m = MUSIC_LAST.lock().unwrap();
+    let m = m.get_or_insert_with(HashMap::new);
+    if let Some((t, last)) = m.get(user) {
+        if *last == q && now - t < MUSIC_SAME_MS {
+            return Err("a mesma música foi pedida há pouco");
+        }
+        if now - t < MUSIC_EVERY_MS {
+            return Err("outro pedido de música agora mesmo");
+        }
     }
-    Some((guild, g))
+    m.insert(user.to_string(), (now, q));
+    Ok(())
+}
+
+/// O título para falar: sem o que vem entre parênteses ou colchetes ("(Clipe Oficial)") nem depois de " | ".
+pub fn spoken_title(title: &str) -> String {
+    let mut out = String::new();
+    let mut depth = 0;
+    for c in title.split(" | ").next().unwrap_or(title).chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = (depth - 1).max(0),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let out = out.trim_matches(|c: char| c == '-' || c == '–' || c.is_whitespace()).to_string();
+    if out.is_empty() { title.to_string() } else { out }
+}
+
+/// "toque <música>" falado na chamada: busca (sem LLM), põe o primeiro resultado na fila e avisa por voz a todos.
+fn play_by_voice(app: &Arc<App>, user: &User, channel: &str, guild: &str, query: String, lang: String) {
+    let (app, user, channel, guild) = (app.clone(), user.clone(), channel.to_string(), guild.to_string());
+    tokio::spawn(async move {
+        let started = crate::now_ms();
+        let ask = format!("{} {query}", if lang == "en" { "play" } else { "toque" });
+        let mut tools = vec![json!({ "name": "music_search", "input": json!({ "query": query, "lang": lang }).to_string(), "ok": true })];
+        // um link (num gatilho "pôr uma música na fila") vai direto; um nome, pela busca
+        let found = if crate::music::resolve::classify(&query).is_some() {
+            let hit = crate::music::search::Hit {
+                source: "link".into(),
+                url: query.clone(),
+                title: query.clone(),
+                artist: None,
+                album: None,
+                duration_ms: None,
+                thumbnail: None,
+                views: None,
+                popularity: None,
+                position: 0,
+                score: 1.0,
+            };
+            Ok(crate::music::search::Found { results: vec![hit], spotify: false, errors: Vec::new() })
+        } else {
+            crate::music::search::search(&app, &query, &lang).await
+        };
+        let (say, status, detail) = match found {
+            Ok(found) => match found.results.first() {
+                Some(top) => match app.music.add(&channel, &guild, &user, &top.url).await {
+                    Ok(v) => {
+                        tools.push(json!({ "name": "music_add", "input": json!({ "url": top.url }).to_string(), "ok": true }));
+                        // pelo link, o título vem da própria fila
+                        let title = if top.source == "link" { v["title"].as_str().unwrap_or("a música").to_string() } else { top.title.clone() };
+                        (format!("Na fila: {}.", spoken_title(&title)), "ok", None)
+                    }
+                    Err(e) => {
+                        tools.push(json!({ "name": "music_add", "input": json!({ "url": top.url }).to_string(), "ok": false, "error": e }));
+                        ("Não consegui pôr a música agora.".to_string(), "error", Some(e))
+                    }
+                },
+                None => ("Não achei essa música.".to_string(), "ok", None),
+            },
+            Err(e) => {
+                tools[0]["ok"] = json!(false);
+                tools[0]["error"] = json!(e);
+                ("Não consegui buscar a música agora.".to_string(), "error", Some(e))
+            }
+        };
+        speak_to_call(&app, &user, &channel, &ask, &say).await;
+        log_interaction(
+            &app,
+            LogEntry {
+                guild_id: &guild,
+                channel_id: &channel,
+                user_id: &user.id,
+                source: "music",
+                question: &ask,
+                answer: &say,
+                tools: &tools,
+                status,
+                detail: detail.as_deref(),
+                ms: crate::now_ms() - started,
+            },
+        )
+        .await;
+    });
+}
+
+/// Fala um aviso curto para todos da chamada, pela voz do assistente (o mesmo caminho das respostas).
+async fn speak_to_call(app: &Arc<App>, user: &User, channel: &str, ask: &str, text: &str) {
+    let speaker = app_settings(app).await.speaker;
+    let to_call = |d: Value| {
+        let mut d = d;
+        d["channelId"] = json!(channel);
+        d["by"] = public(user);
+        app.hub.to_users(&app.hub.voice_user_ids(channel), "agent:voice-call", d);
+    };
+    match voice_models::speak(app, text, &speaker).await {
+        Ok(rx) => {
+            let started = crate::now_ms();
+            set_speaking(channel, started + 60_000);
+            let (id, mut progress, sp) = keep_speech(&user.id, Some(channel), rx);
+            to_call(json!({ "state": "speak", "id": id, "ask": ask, "text": text, "failed": false }));
+            while !progress.borrow_and_update().1 {
+                if progress.changed().await.is_err() {
+                    break;
+                }
+            }
+            let ms = (sp.bytes() as i64) * 1000 / (2 * voice_models::TTS_RATE as i64);
+            set_speaking(channel, started + ms + 1500);
+        }
+        Err(e) => {
+            eprintln!("músicas por voz: não deu para gerar a voz: {e}");
+            to_call(json!({ "state": "error", "ask": ask, "text": text }));
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ o que o assistente ouviu */
+
+/// Quantas leituras guardar por pessoa e por quanto tempo (só na memória).
+const HEARD_KEEP: usize = 5;
+const HEARD_MS: i64 = 30 * 60 * 1000;
+
+/// Uma leitura final do reconhecimento de voz e o que ela ativou.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Heard {
+    pub text: String,
+    pub at: i64,
+    pub channel_id: String,
+    /// `{kind, detail}`: `assistant`, `armed`, `sound`, `music`, `filtered`, `ignored` ou `none`.
+    pub activation: Vec<Value>,
+}
+
+/// (servidor, pessoa) → (última leitura, as leituras, a mais nova no fim).
+static HEARD: Mutex<Option<HashMap<(String, String), (i64, VecDeque<Heard>)>>> = Mutex::new(None);
+
+fn record_heard(guild: &str, user: &str, h: Heard) {
+    let now = h.at;
+    let mut m = HEARD.lock().unwrap();
+    let m = m.get_or_insert_with(HashMap::new);
+    m.retain(|_, (at, _)| now - *at < HEARD_MS);
+    let e = m.entry((guild.to_string(), user.to_string())).or_insert_with(|| (now, VecDeque::new()));
+    e.0 = now;
+    e.1.push_back(h);
+    while e.1.len() > HEARD_KEEP {
+        e.1.pop_front();
+    }
+}
+
+/// As leituras de uma pessoa num servidor, a mais nova primeiro.
+fn heard_of(guild: &str, user: &str, now: i64) -> Vec<Heard> {
+    let m = HEARD.lock().unwrap();
+    m.as_ref()
+        .and_then(|m| m.get(&(guild.to_string(), user.to_string())))
+        .filter(|(at, _)| now - at < HEARD_MS)
+        .map(|(_, l)| l.iter().rev().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Quem tem leituras guardadas neste servidor.
+fn heard_people(guild: &str, now: i64) -> Vec<String> {
+    let m = HEARD.lock().unwrap();
+    m.as_ref().map(|m| m.iter().filter(|((g, _), (at, _))| g == guild && now - at < HEARD_MS).map(|((_, u), _)| u.clone()).collect()).unwrap_or_default()
+}
+
+fn act(kind: &str, detail: Option<String>) -> Value {
+    json!({ "kind": kind, "detail": detail })
+}
+
+#[derive(Deserialize)]
+struct HeardQuery {
+    #[serde(default)]
+    user: String,
+}
+
+/// `GET /api/agent/voice/guilds/{id}/heard?user=`: as últimas leituras do reconhecimento de voz de quem pede (ou, para
+/// administradores do servidor, de outra pessoa) e o que cada uma ativou.
+async fn heard_get(State(app): AppState, AuthUser(me, _): AuthUser, Path(id): Path<String>, Query(q): Query<HeardQuery>) -> ApiResult<Json<Value>> {
+    let Some(perms) = member_perms(&app, &id, &me.id).await? else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Servidor não encontrado"));
+    };
+    let admin = perm::has(perms, perm::ADMIN);
+    let who = if q.user.is_empty() { me.id.clone() } else { q.user.clone() };
+    if who != me.id && !admin {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "Só administradores veem o que o assistente ouviu dos outros"));
+    }
+    let now = crate::now_ms();
+    let sql = format!("SELECT {USER_COLS} FROM users u WHERE u.id = ?1");
+    let name = |u: Option<User>, id: &str| json!({ "id": id, "displayName": u.map(|u| crate::models::plain_text(&u.display_name)).unwrap_or_else(|| "?".into()) });
+    let user = name(app.db.query_one(&sql, [who.as_str()], user_from_row).await.ok().flatten(), &who);
+    let mut people = Vec::new();
+    if admin {
+        for uid in heard_people(&id, now) {
+            let u = app.db.query_one(&sql, [uid.as_str()], user_from_row).await.ok().flatten();
+            people.push(name(u, &uid));
+        }
+    }
+    Ok(Json(json!({ "user": user, "entries": heard_of(&id, &who, now), "admin": admin, "people": people })))
+}
+
+/// Cada gatilho dispara de novo só depois de um tempo (em cada canal), para uma frase repetida não virar spam.
+static TRIGGER_COOLDOWN: Mutex<Option<HashMap<(String, String), i64>>> = Mutex::new(None);
+
+/// Um gatilho falado na chamada: roda o evento com as permissões de quem falou. O que não deu certo (sem permissão,
+/// nada tocando…) aparece só para quem falou.
+fn fire_trigger(app: &Arc<App>, user: &User, channel: &str, guild: &str, trigger: &Trigger) {
+    let (app, user, channel, guild, t) = (app.clone(), user.clone(), channel.to_string(), guild.to_string(), trigger.clone());
+    tokio::spawn(async move {
+        let now = crate::now_ms();
+        // a mesma frase de novo só depois de um tempo (em cada canal)
+        let cooldown = match t.arg("sound") {
+            Some(id) => crate::sounds::by_id(&app, id).await.map(|s| crate::sounds::cooldown_ms(s.duration_ms).min(8_000)).unwrap_or(4_000),
+            None => 4_000,
+        };
+        {
+            let mut m = TRIGGER_COOLDOWN.lock().unwrap();
+            let m = m.get_or_insert_with(HashMap::new);
+            m.retain(|_, until| *until > now);
+            let key = (channel.clone(), t.word.clone());
+            if m.get(&key).is_some_and(|until| *until > now) {
+                return;
+            }
+            m.insert(key, now + cooldown);
+        }
+        let admin = || async { member_perms(&app, &guild, &user.id).await.ok().flatten().is_some_and(|p| perm::has(p, perm::ADMIN)) };
+        let r: Result<(), String> = match t.event.as_str() {
+            "play_sound" => {
+                let sound = match t.arg("sound") {
+                    Some(id) => crate::sounds::by_id(&app, id).await,
+                    None => None,
+                };
+                if !app.hub.modules().has(crate::modules::Module::Sounds) {
+                    Err("Os sons rápidos estão desligados no app".into())
+                } else if !crate::sounds::guild_allows(&app, &guild).await {
+                    Err("Os sons rápidos estão desligados neste servidor".into())
+                } else if crate::sounds::muted_in_guild(&app, &guild, &user.id).await {
+                    Err("Um administrador silenciou os seus sons rápidos neste servidor".into())
+                } else if let Some(sound) = sound {
+                    app.hub.to_users(
+                        &app.hub.voice_user_ids(&channel),
+                        "sound:play",
+                        json!({ "channelId": channel, "by": user, "sound": sound, "at": now, "trigger": t.word }),
+                    );
+                    Ok(())
+                } else {
+                    Err("O som deste gatilho foi apagado".into())
+                }
+            }
+            "play_song" => {
+                let can = app.hub.modules().has(crate::modules::Module::Music)
+                    && member_perms(&app, &guild, &user.id).await.ok().flatten().is_some_and(|p| perm::has(p, perm::MUSIC_ADD));
+                match (can, t.arg("song")) {
+                    (false, _) => Err("Você não tem permissão para pôr músicas neste servidor".into()),
+                    (true, None) => Err("O gatilho não diz qual música".into()),
+                    (true, Some(song)) => {
+                        play_by_voice(&app, &user, &channel, &guild, song.to_string(), "pt".into());
+                        Ok(())
+                    }
+                }
+            }
+            "assistant_pause" | "assistant_resume" | "assistant_auto" if !admin().await => {
+                Err("Só administradores do servidor mudam o assistente da chamada".into())
+            }
+            "assistant_pause" | "assistant_resume" => {
+                set_paused(&app, &channel, &user, t.event == "assistant_pause");
+                Ok(())
+            }
+            "assistant_auto" => {
+                let mut g = guild_settings(&app, &guild).await;
+                g.auto = t.arg("state") == Some("on");
+                store_settings(&app, &guild, &g).await.map_err(|_| "Não deu para salvar agora".to_string())
+            }
+            ev => match music_op(ev) {
+                Some(op) => {
+                    let v = app.hub.act_as(&app, &user, op, json!({})).await;
+                    match v.get("error").and_then(Value::as_str) {
+                        Some(e) => Err(e.to_string()),
+                        None => Ok(()),
+                    }
+                }
+                None => Err("Evento desconhecido".into()),
+            },
+        };
+        let label = event_label(&t);
+        if let Err(e) = &r {
+            app.hub.to_user(&user.id, "agent:trigger", json!({ "ok": false, "word": t.word, "event": label, "error": e }));
+        }
+        app.audit(
+            crate::audit::Entry::new(&guild, "voice.trigger", &user.id)
+                .channel(&channel)
+                .detail(json!({ "word": t.word, "event": t.event, "args": t.args, "ok": r.is_ok() })),
+        );
+    });
 }
 
 async fn channel_name(app: &App, channel_id: &str) -> String {
@@ -694,13 +1620,10 @@ async fn listen(ws: WebSocketUpgrade, Query(q): Query<ListenQuery>, State(app): 
         return (StatusCode::SERVICE_UNAVAILABLE, "O servidor de modelos de voz não está ligado").into_response();
     }
     let mode = if q.mode == "call" {
-        if !agent::enabled(&app).await {
-            return (StatusCode::NOT_FOUND, "O assistente não está disponível").into_response();
-        }
-        let Some((guild, _)) = call_ok(&app, &user, &q.channel).await else {
+        let Some(access) = call_access(&app, &user, &q.channel).await else {
             return (StatusCode::FORBIDDEN, "O assistente não está ligado neste canal de voz").into_response();
         };
-        Mode::Call { name: channel_name(&app, &q.channel).await, channel: q.channel.clone(), guild }
+        Mode::Call { name: channel_name(&app, &q.channel).await, channel: q.channel.clone(), guild: access.guild }
     } else {
         if user.guest || !agent::has_access_for(&app, &user).await {
             return (StatusCode::NOT_FOUND, "O assistente não está disponível").into_response();
@@ -756,12 +1679,32 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
         Mode::Call { channel, .. } => Some(channel.clone()),
         Mode::Window => None,
     };
-    let mut word = match &mode {
-        Mode::Call { guild, .. } => guild_settings(&app, guild).await.word,
-        Mode::Window => DEFAULT_WORD.to_string(),
-    };
+    let mut word = DEFAULT_WORD.to_string();
+    // na chamada: leva pedidos ao assistente (`can_ask`) e/ou toca os sons por palavra (`triggers`)
+    let mut can_ask = true;
+    let mut triggers: Vec<Trigger> = Vec::new();
+    // músicas por voz ("toque …") e os ajustes do servidor (o filtro, para o registro do que foi ouvido)
+    let mut music_words: Vec<MusicWord> = Vec::new();
+    let mut settings = GuildVoice::default();
+    if let Mode::Call { channel, .. } = &mode {
+        match call_access(&app, &user, channel).await {
+            Some(a) => {
+                word = a.g.word.clone();
+                can_ask = a.ask;
+                music_words = if a.music { a.g.music_words.clone() } else { Vec::new() };
+                triggers = a.triggers();
+                settings = a.g;
+            }
+            None => {
+                let _ = send_json(&mut sink, json!({ "type": "closed" })).await;
+                return;
+            }
+        }
+    }
+    // os sons que já tocaram nesta fala (o parcial e o final repetem a mesma palavra)
+    let mut fired: Vec<String> = Vec::new();
     let paused = call_channel.as_deref().and_then(|c| paused_by(&app, c));
-    if !send_json(&mut sink, json!({ "type": "ready", "word": word, "paused": paused })).await {
+    if !send_json(&mut sink, json!({ "type": "ready", "word": word, "paused": paused, "ask": can_ask, "sounds": !triggers.is_empty() })).await {
         return;
     }
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
@@ -775,16 +1718,17 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
     let mut armed_until = 0i64;
     let mut check = tokio::time::interval(Duration::from_secs(5));
     check.tick().await;
-    // na chamada: a voz desta pessoa não conta enquanto o assistente está pausado para todos ou outra pessoa tem a vez
-    let muted_here = |app: &App| match call_channel.as_deref() {
-        Some(c) => paused_by(app, c).is_some() || floor_of(c).is_some_and(|u| u != user.id),
+    // na chamada: a voz desta pessoa não vai ao assistente enquanto ele está pausado para todos, outra pessoa tem a vez
+    // ou ela não pode pedir (os sons por palavra continuam)
+    let muted_here = |app: &App, can_ask: bool| match call_channel.as_deref() {
+        Some(c) => !can_ask || paused_by(app, c).is_some() || floor_of(c).is_some_and(|u| u != user.id),
         None => false,
     };
     loop {
         tokio::select! {
             m = stream.next() => match m {
                 Some(Ok(WsMessage::Binary(b))) => {
-                    if !muted_here(&app) {
+                    if !muted_here(&app, can_ask) || !triggers.is_empty() || !music_words.is_empty() {
                         // fila cheia (o ASR atrasou): descarta, para não acumular atraso
                         let _ = asr.tx.try_send(AsrIn::Audio(b));
                     }
@@ -816,7 +1760,90 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
                     break;
                 };
                 let ch = call_channel.as_deref();
-                if muted_here(&app) || ch.is_some_and(is_speaking) {
+                let call_guild = match &mode {
+                    Mode::Call { guild, .. } => Some(guild.clone()),
+                    Mode::Window => None,
+                };
+                // a leitura final, na chamada: entra em "o que o assistente ouviu" com o que ela ativou
+                let heard_text = ev["text"].as_str().map(str::trim).filter(|t| !t.is_empty() && ev["type"] == "final" && ch.is_some()).map(str::to_string);
+                let mut acts: Vec<Value> = Vec::new();
+                let note = |acts: Vec<Value>| {
+                    if let (Some(t), Some(g), Some(c)) = (&heard_text, &call_guild, ch) {
+                        let activation = if acts.is_empty() { vec![act("none", None)] } else { acts };
+                        record_heard(g, &user.id, Heard { text: t.clone(), at: crate::now_ms(), channel_id: c.to_string(), activation });
+                        // "O que o assistente ouviu" aberto recarrega na hora (o aviso não leva a fala)
+                        app.hub.to_guild(g, "agent:heard", json!({ "guildId": g, "userId": user.id }));
+                    }
+                };
+                // o que está sendo ouvido agora, para o próprio app (o "ao vivo" de "O que o assistente ouviu")
+                if ch.is_some() && ev["type"] == "partial" {
+                    if let Some(t) = ev["text"].as_str().filter(|t| !t.trim().is_empty()) {
+                        let _ = send_json(&mut sink, json!({ "type": "live", "text": t })).await;
+                    }
+                }
+                // enquanto o assistente fala na chamada, nada conta (a voz dele volta pelos microfones)
+                if ch.is_some_and(is_speaking) {
+                    note(vec![act("ignored", Some("o assistente estava falando".into()))]);
+                    continue;
+                }
+                // os sons por palavra: valem para qualquer fala, sem a palavra de ativação
+                if let (Some(c), Mode::Call { guild, .. }) = (ch, &mode) {
+                    if !triggers.is_empty() {
+                        if let Some(text) = ev["text"].as_str().filter(|_| matches!(ev["type"].as_str(), Some("partial" | "final"))) {
+                            for t in trigger_hits(text, &triggers) {
+                                if !fired.contains(&t.word) {
+                                    fired.push(t.word.clone());
+                                    fire_trigger(&app, &user, c, guild, t);
+                                }
+                            }
+                        }
+                    }
+                    if ev["type"] == "final" {
+                        for w in &fired {
+                            if let Some(t) = triggers.iter().find(|t| &t.word == w) {
+                                acts.push(act("event", Some(format!("“{}” → {}", t.word, event_label(t)))));
+                            }
+                        }
+                    }
+                    if matches!(ev["type"].as_str(), Some("final" | "speech_start")) {
+                        fired.clear();
+                    }
+                }
+                // músicas por voz: "toque <música>" no começo da fala (ou logo depois da palavra de ativação)
+                if let (Some(c), Some(g), Some(text)) = (ch, &call_guild, &heard_text) {
+                    if let Some((query, lang)) = music_request(text, &music_words, &word) {
+                        let why = if paused_by(&app, c).is_some() {
+                            Some("o assistente estava pausado para todos")
+                        } else if floor_of(c).is_some_and(|u| u != user.id) {
+                            Some("outra pessoa estava com a vez")
+                        } else {
+                            music_allowed(&user.id, &query, crate::now_ms()).err()
+                        };
+                        match why {
+                            Some(w) => acts.push(act("ignored", Some(format!("música: {w}")))),
+                            None => {
+                                acts.push(act("music", Some(query.clone())));
+                                armed_until = 0;
+                                if release_floor(c, &user.id) {
+                                    announce_floor(&app, c, None);
+                                }
+                                let _ = send_json(&mut sink, json!({ "type": "final", "text": text, "command": true })).await;
+                                play_by_voice(&app, &user, c, g, query, lang);
+                            }
+                        }
+                        note(acts);
+                        continue;
+                    }
+                }
+                if muted_here(&app, can_ask) {
+                    // pausado ou com a vez de outra pessoa: só conta como ignorada se chamou o assistente
+                    if let (Some(c), Some(text)) = (ch, &heard_text) {
+                        if can_ask && after_wake(text, &word).is_some() {
+                            let why = if paused_by(&app, c).is_some() { "o assistente estava pausado para todos" } else { "outra pessoa estava com a vez" };
+                            acts.push(act("ignored", Some(why.into())));
+                        }
+                    }
+                    note(acts);
                     continue;
                 }
                 match ev["type"].as_str() {
@@ -859,7 +1886,18 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
                             (Some(_), None) => None,
                         };
                         let _ = send_json(&mut sink, json!({ "type": "final", "text": text, "command": command.is_some() })).await;
-                        let Some(command) = command else { continue };
+                        match &command {
+                            Some(cmd) => match settings.banned_in(cmd) {
+                                Some(w) => acts.push(act("filtered", Some(w))),
+                                None => acts.push(act("assistant", Some(cmd.clone()))),
+                            },
+                            None if armed_until > now => acts.push(act("armed", None)),
+                            None => {}
+                        }
+                        let Some(command) = command else {
+                            note(acts);
+                            continue;
+                        };
                         armed_until = 0;
                         if let Some(c) = ch {
                             // o pedido terminou de ser ditado: os outros voltam a ser ouvidos
@@ -869,8 +1907,12 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
                         }
                         if busy.swap(true, Ordering::SeqCst) {
                             let _ = send_json(&mut sink, json!({ "type": "busy" })).await;
+                            acts.retain(|a| a["kind"] != "assistant");
+                            acts.push(act("ignored", Some("o assistente ainda respondia o pedido anterior".into())));
+                            note(acts);
                             continue;
                         }
+                        note(acts);
                         let job = Job { app: app.clone(), user: user.clone(), token: token.clone(), mode: mode.clone(), ctx: ctx.clone(), out: out_tx.clone(), busy: busy.clone() };
                         tokio::spawn(job.run(command));
                     }
@@ -888,8 +1930,15 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
             _ = check.tick() => {
                 // a pessoa saiu da chamada, o assistente foi desligado ou o acesso acabou: fecha
                 let ok = match &mode {
-                    Mode::Call { channel, .. } => match call_ok(&app, &user, channel).await {
-                        Some((_, g)) => { word = g.word; true }
+                    Mode::Call { channel, .. } => match call_access(&app, &user, channel).await {
+                        Some(a) => {
+                            word = a.g.word.clone();
+                            can_ask = a.ask;
+                            music_words = if a.music { a.g.music_words.clone() } else { Vec::new() };
+                            triggers = a.triggers();
+                            settings = a.g;
+                            true
+                        }
                         None => false,
                     },
                     Mode::Window => agent::has_access_for(&app, &user).await,
@@ -1001,6 +2050,126 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtro_de_palavroes() {
+        let list: Vec<String> = DEFAULT_BANNED.iter().map(|w| w.to_string()).collect();
+        assert_eq!(banned_in("Assistente, que PORRA é essa?", &list).as_deref(), Some("porra"));
+        assert_eq!(banned_in("toca aquela fodástica", &list).as_deref(), Some("fod*"), "o * vale para o começo da palavra");
+        assert_eq!(banned_in("vai tomar no cu", &list).as_deref(), Some("cu"));
+        assert_eq!(banned_in("que horas são em Curitiba?", &list), None, "só a palavra inteira");
+        assert_eq!(banned_in("computador e cúpula", &list), None);
+        let phrase = vec!["filho da puta".to_string()];
+        assert!(banned_in("seu filho da... puta", &phrase).is_some());
+        assert!(banned_in("filho da vizinha", &phrase).is_none());
+        let mut g = GuildVoice::default();
+        assert!(g.banned_in("merda").is_some());
+        g.filter = false;
+        assert!(g.banned_in("merda").is_none(), "desligado, nada é barrado");
+    }
+
+    fn som(word: &str, id: &str) -> Trigger {
+        Trigger { word: word.into(), event: "play_sound".into(), args: BTreeMap::from([("sound".to_string(), id.to_string())]), sound_id: None }
+    }
+
+    fn evento(word: &str, event: &str) -> Trigger {
+        Trigger { word: word.into(), event: event.into(), args: BTreeMap::new(), sound_id: None }
+    }
+
+    #[test]
+    fn gatilhos_e_eventos() {
+        let t = vec![som("suspeito", "a"), evento("parar musica", "pause_song")];
+        let names = |text: &str| trigger_hits(text, &t).iter().map(|x| x.event.clone()).collect::<Vec<_>>().join(",");
+        assert_eq!(names("Pode parar música aí"), "pause_song", "frase no meio da fala, sem acento");
+        assert_eq!(names("parar a música"), "", "a frase inteira, na ordem");
+        // o formato antigo (só sons) vira "tocar um som"
+        let antigo: Trigger = serde_json::from_str(r#"{"word":"opa","soundId":"x1"}"#).unwrap();
+        let antigo = antigo.upgrade();
+        assert_eq!((antigo.event.as_str(), antigo.arg("sound")), ("play_sound", Some("x1")));
+        assert!(serde_json::to_string(&antigo).unwrap().contains(r#""args":{"sound":"x1"}"#));
+        // o rótulo do evento, com os argumentos (as opções pelo nome)
+        let auto = Trigger { word: "modo auto".into(), event: "assistant_auto".into(), args: BTreeMap::from([("state".to_string(), "on".to_string())]), sound_id: None };
+        assert_eq!(event_label(&auto), "Modo automático do assistente: Ligar");
+        assert_eq!(event_label(&evento("x", "pause_song")), "Pausar a música");
+        assert!(EVENTS.iter().all(|e| e.id == "play_sound" || e.id == "play_song" || e.id.starts_with("assistant") || music_op(e.id).is_some()), "todo evento tem quem o rode");
+    }
+
+    #[test]
+    fn sons_por_palavra() {
+        let t = vec![som("suspeito", "a"), som("bom dia", "b")];
+        let ids = |text: &str| trigger_hits(text, &t).iter().map(|x| x.arg("sound").unwrap_or_default().to_string()).collect::<Vec<_>>().join(",");
+        assert_eq!(ids("Isso é muito SUSPEITO!"), "a");
+        assert_eq!(ids("bom dia, pessoal, suspeito"), "a,b");
+        assert_eq!(ids("suspeitos"), "", "só a palavra inteira");
+        assert_eq!(ids("bom, dia"), "b", "pontuação não importa");
+        let g = GuildVoice::default();
+        assert!(clean_trigger("Suspeito", &g).is_ok());
+        assert_eq!(clean_trigger("Suspeito!", &g).ok().as_deref(), Some("suspeito"));
+        assert_eq!(clean_trigger("  Parar   Música ", &g).ok().as_deref(), Some("parar música"), "guarda com acento");
+        let pado = GuildVoice { word: "ei pado".into(), ..Default::default() };
+        for bad in ["play", "Toque", "assistente", "ei pado", "toque aquela", "a"] {
+            assert!(clean_trigger(bad, &pado).is_err(), "{bad} é reservada ou curta demais");
+        }
+        assert!(clean_trigger("parar música", &pado).is_ok(), "comandos de música são gatilhos agora");
+        // sem "play" nas palavras de música, um som pode se chamar "play"
+        let sem_play = GuildVoice { music_words: vec![MusicWord { word: "toque".into(), lang: "pt".into() }], ..Default::default() };
+        assert!(clean_trigger("play", &sem_play).is_ok());
+    }
+
+    #[test]
+    fn pedido_de_musica_falado() {
+        let w = default_music_words();
+        assert_eq!(music_request("Toque Evidências!", &w, "assistente"), Some(("Evidências".into(), "pt".into())));
+        assert_eq!(music_request("play shape of you", &w, "assistente"), Some(("shape of you".into(), "en".into())));
+        assert_eq!(music_request("Assistente, toca Tempo Perdido.", &w, "assistente"), Some(("Tempo Perdido".into(), "pt".into())));
+        assert_eq!(music_request("ele toca violão muito bem", &w, "assistente"), None, "só no começo da fala");
+        assert_eq!(music_request("toque", &w, "assistente"), None, "sem o nome da música");
+        assert_eq!(music_request("toque...", &w, "assistente"), None);
+        // o reconhecimento de voz escreve como ouviu
+        assert_eq!(music_request("Toki Evidências", &w, "assistente"), Some(("Evidências".into(), "pt".into())));
+        assert_eq!(music_request("Toky evidências", &w, "assistente"), Some(("evidências".into(), "pt".into())));
+        assert_eq!(music_request("plei shape of you", &w, "assistente"), Some(("shape of you".into(), "en".into())));
+        assert_eq!(music_request("touca de lã", &w, "assistente"), None, "som parecido não é igual");
+        assert_eq!(sounds_like("toque"), sounds_like("toki"));
+        assert_eq!(sounds_like("play"), sounds_like("plei"));
+        assert_ne!(sounds_like("toque"), sounds_like("toca"));
+        let g = GuildVoice::default();
+        assert!(clean_music_word("assistente", &g).is_err());
+        assert!(clean_music_word("assistente", &GuildVoice { word: "ei pado".into(), ..Default::default() }).is_err());
+        assert_eq!(clean_music_word("Bota", &g).ok().as_deref(), Some("bota"));
+        let com_som = GuildVoice { triggers: vec![som("suspeito", "a")], ..Default::default() };
+        assert!(clean_music_word("suspeito", &com_som).is_err());
+    }
+
+    #[test]
+    fn pedido_de_musica_repetido() {
+        let u = "u-music-repeat";
+        assert!(music_allowed(u, "Evidências", 100_000).is_ok());
+        assert_eq!(music_allowed(u, "Tempo perdido", 103_000), Err("outro pedido de música agora mesmo"));
+        assert_eq!(music_allowed(u, "evidencias", 120_000), Err("a mesma música foi pedida há pouco"));
+        assert!(music_allowed(u, "Tempo perdido", 120_000).is_ok());
+        assert!(music_allowed(u, "Evidências", 160_000).is_ok());
+    }
+
+    #[test]
+    fn titulo_para_falar() {
+        assert_eq!(spoken_title("Chitãozinho & Xororó - Evidências (Clipe Oficial)"), "Chitãozinho & Xororó - Evidências");
+        assert_eq!(spoken_title("Shape of You [Official Video] | Ed Sheeran"), "Shape of You");
+        assert_eq!(spoken_title("(Ao Vivo)"), "(Ao Vivo)");
+    }
+
+    #[test]
+    fn leituras_guardadas() {
+        let (g, u) = ("g-heard", "u-heard");
+        for i in 0..7 {
+            record_heard(g, u, Heard { text: format!("fala {i}"), at: 1_000 + i, channel_id: "c".into(), activation: vec![act("none", None)] });
+        }
+        let h = heard_of(g, u, 2_000);
+        assert_eq!(h.len(), 5, "só as últimas 5");
+        assert_eq!(h[0].text, "fala 6", "a mais nova primeiro");
+        assert_eq!(heard_people(g, 2_000), vec![u.to_string()]);
+        assert!(heard_of(g, u, 1_006 + HEARD_MS).is_empty(), "somem depois de 30 min");
+    }
 
     #[test]
     fn normaliza_sem_acento_nem_pontuacao() {

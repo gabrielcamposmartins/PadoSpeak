@@ -596,8 +596,16 @@ async fn save_search(app: &App, me: &User, id: &str, key: Option<&str>, base: Op
         };
     }
     if e.id == agent_web::SEARXNG {
-        let b = base.unwrap_or_default();
-        cfg.base = llm::clean_base(b).map_err(|_| bad("Digite o endereço do SearXNG inteiro (por exemplo, https://busca.exemplo.com)"))?;
+        // vazio: o SearXNG do nó de mídia
+        let b = base.unwrap_or_default().trim();
+        cfg.base = if b.is_empty() {
+            if cfg.relay.is_none() {
+                return Err(bad("Sem endereço, a pesquisa vai pelo SearXNG do nó de mídia, e nenhum nó que pesquisa está ligado agora"));
+            }
+            String::new()
+        } else {
+            llm::clean_base(b).map_err(|_| bad("Digite o endereço do SearXNG inteiro (por exemplo, https://busca.exemplo.com), ou deixe vazio para usar o do nó de mídia"))?
+        };
     }
     if e.id != agent_web::OFF {
         agent_web::unblock();
@@ -1609,6 +1617,45 @@ pub async fn server_ready(app: &App, guild_id: &str) -> Result<(User, Resolved),
 /// o acesso de quem chamou, que pode nem ter o assistente. Não há cartão de confirmação: o que não tem volta ele
 /// pergunta antes, e a mesma pessoa confirma no pedido seguinte (a conversa curta do canal guarda o contexto).
 pub async fn ask_as_server(app: &Arc<App>, requester: &User, ask: &ServerAsk) -> Result<String, String> {
+    let started = crate::now_ms();
+    let source = if ask.voice { "voice" } else { "text" };
+    let log = |answer: String, tools: Vec<Value>, status: &'static str, detail: Option<String>| async move {
+        crate::voice_agent::log_interaction(
+            app,
+            crate::voice_agent::LogEntry {
+                guild_id: &ask.guild_id,
+                channel_id: &ask.channel_id,
+                user_id: &requester.id,
+                source,
+                question: &ask.text,
+                answer: &answer,
+                tools: &tools,
+                status,
+                detail: detail.as_deref(),
+                ms: crate::now_ms() - started,
+            },
+        )
+        .await
+    };
+    // o filtro de palavrões do servidor: com uma palavra da lista, o modelo nem é chamado
+    if let Some(word) = crate::voice_agent::guild_settings(app, &ask.guild_id).await.banned_in(&ask.text) {
+        log(SERVER_FILTERED.to_string(), Vec::new(), "filtered", Some(format!("palavra do filtro: {word}"))).await;
+        return Ok(SERVER_FILTERED.to_string());
+    }
+    let trace = Arc::new(Mutex::new(Vec::new()));
+    let r = ask_server_inner(app, requester, ask, trace.clone()).await;
+    let tools = trace.lock().unwrap().clone();
+    match &r {
+        Ok(t) => log(t.clone(), tools, "ok", None).await,
+        Err(e) => log(String::new(), tools, "error", Some(e.clone())).await,
+    }
+    r
+}
+
+/// O que o assistente do servidor responde a um pedido com uma palavra do filtro (sem chamar o modelo).
+pub const SERVER_FILTERED: &str = "Não respondo a pedidos com esse tipo de linguagem.";
+
+async fn ask_server_inner(app: &Arc<App>, requester: &User, ask: &ServerAsk, trace: Arc<Mutex<Vec<Value>>>) -> Result<String, String> {
     let (owner, using) = server_ready(app, &ask.guild_id).await?;
     // um pedido por vez em cada canal: o seguinte espera a vez (até 2 min)
     let mut waited = 0;
@@ -1622,10 +1669,30 @@ pub async fn ask_as_server(app: &Arc<App>, requester: &User, ask: &ServerAsk) ->
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     };
-    with_session(app, requester, |token| async move { server_loop(app, requester, &owner, &token, &using, ask).await }).await
+    with_session(app, requester, |token| async move { server_loop(app, requester, &owner, &token, &using, ask, &trace).await }).await
 }
 
-async fn server_loop(app: &Arc<App>, me: &User, owner: &User, token: &str, using: &Resolved, ask: &ServerAsk) -> Result<String, String> {
+/// Uma ferramenta usada, para o registro do servidor: o nome, os parâmetros (curtos) e se deu certo.
+fn trace_tool(name: &str, input: &Value, r: Option<&Result<Value, String>>) -> Value {
+    let mut args = input.to_string();
+    if args.chars().count() > 400 {
+        args = args.chars().take(400).collect::<String>() + "…";
+    }
+    match r {
+        Some(Err(e)) => json!({ "name": name, "input": args, "ok": false, "error": e.chars().take(300).collect::<String>() }),
+        _ => json!({ "name": name, "input": args, "ok": true }),
+    }
+}
+
+async fn server_loop(
+    app: &Arc<App>,
+    me: &User,
+    owner: &User,
+    token: &str,
+    using: &Resolved,
+    ask: &ServerAsk,
+    trace: &Arc<Mutex<Vec<Value>>>,
+) -> Result<String, String> {
     let mut ctx = Ctx::load(app, me).await;
     ctx.auto = true;
     let mut tools: Vec<Value> = tool_defs(&ctx).into_iter().filter(|t| !NOT_SCHEDULABLE.contains(&t.name)).map(|t| t.wire()).collect();
@@ -1732,6 +1799,10 @@ async fn server_loop(app: &Arc<App>, me: &User, owner: &User, token: &str, using
         if !t.is_empty() {
             said = t;
         }
+        // as pesquisas que a própria API fez (web_search) também vão para o registro
+        for b in blocks(&content).filter(|b| b["type"] == "server_tool_use") {
+            trace.lock().unwrap().push(trace_tool(b["name"].as_str().unwrap_or("web_search"), &b["input"], None));
+        }
         messages.push(json!({ "role": "assistant", "content": content }));
         if stop == "pause_turn" {
             pauses += 1;
@@ -1752,6 +1823,7 @@ async fn server_loop(app: &Arc<App>, me: &User, owner: &User, token: &str, using
             } else {
                 run_tool(app, me, token, &ctx, using.own, &mut own_web, name, &b["input"]).await
             };
+            trace.lock().unwrap().push(trace_tool(name, &b["input"], Some(&r)));
             results.push(tool_result(&b["id"], r));
         }
         messages.push(json!({ "role": "user", "content": results }));
@@ -2361,7 +2433,10 @@ fn obj(props: Value, required: &[&str]) -> Value {
 pub(crate) fn needs_confirm(name: &str) -> bool {
     matches!(
         name,
-        "send_message"
+        "voice_moderate"
+            | "edit_member_permissions"
+            | "assistant_access"
+            | "send_message"
             | "send_nudge"
             | "send_notification"
             | "update_server"
@@ -2392,6 +2467,35 @@ const PERMS_HELP: &str = "Bits de permissão (some os que quiser): 1 administrad
 8 silenciar na voz, 16 desconectar da voz, 32 mover entre canais, 64 pôr música, 128 pausar a música dos outros, \
 256 pular a dos outros, 512 tirar da fila a dos outros, 1024 voltar música, 2048 recomeçar a dos outros, 4096 limpar a fila, \
 8192 sons rápidos, 16384 fixar mensagens, 32768 gerenciar cargos.";
+
+/// Os nomes das permissões de um membro (para `edit_member_permissions`) e o bit de cada uma.
+const PERM_NAMES: [&str; 16] = [
+    "admin", "invite", "channels", "mute", "disconnect", "move", "music_add", "music_pause_others", "music_skip_others",
+    "music_remove_others", "music_previous", "music_restart_others", "music_clear", "sounds", "pin", "roles",
+];
+
+fn perm_bit(name: &str) -> Option<i64> {
+    use crate::api::perm;
+    Some(match name {
+        "admin" => perm::ADMIN,
+        "invite" => perm::INVITE,
+        "channels" => perm::CHANNELS,
+        "mute" => perm::MUTE,
+        "disconnect" => perm::DISCONNECT,
+        "move" => perm::MOVE,
+        "music_add" => perm::MUSIC_ADD,
+        "music_pause_others" => perm::MUSIC_PAUSE_OTHERS,
+        "music_skip_others" => perm::MUSIC_SKIP_OTHERS,
+        "music_remove_others" => perm::MUSIC_REMOVE_OTHERS,
+        "music_previous" => perm::MUSIC_PREVIOUS,
+        "music_restart_others" => perm::MUSIC_RESTART_OTHERS,
+        "music_clear" => perm::MUSIC_CLEAR,
+        "sounds" => perm::SOUNDS,
+        "pin" => perm::PIN,
+        "roles" => perm::ROLES,
+        _ => return None,
+    })
+}
 
 pub(crate) fn tool_defs(ctx: &Ctx) -> Vec<Tool> {
     let mut t = vec![
@@ -2605,6 +2709,31 @@ pub(crate) fn tool_defs(ctx: &Ctx) -> Vec<Tool> {
             ),
         },
         Tool {
+            name: "edit_member_permissions",
+            desc: "Dá (add) ou tira (remove) permissões de um membro num servidor pelo nome, sem mexer nas outras (a pessoa \
+                   passa para a lista personalizada). Só administradores; dar ou tirar administrador, só o dono. Cargos \
+                   também dão permissões (veja list_roles). A pessoa confirma antes.",
+            schema: obj(
+                json!({
+                    "server_id": { "type": "string" },
+                    "user_id": { "type": "string" },
+                    "add": { "type": "array", "items": { "type": "string", "enum": PERM_NAMES }, "description": "Permissões a dar" },
+                    "remove": { "type": "array", "items": { "type": "string", "enum": PERM_NAMES }, "description": "Permissões a tirar" },
+                }),
+                &["server_id", "user_id"],
+            ),
+        },
+        Tool {
+            name: "assistant_access",
+            desc: "Libera (allowed true) ou proíbe (allowed false) alguém de usar o assistente do servidor (na chamada e com \
+                   @assistente) num servidor: quem é proibido continua ouvindo as respostas na chamada. Só administradores do \
+                   servidor; o dono não pode ser proibido. A pessoa confirma antes.",
+            schema: obj(
+                json!({ "server_id": { "type": "string" }, "user_id": { "type": "string" }, "allowed": { "type": "boolean" } }),
+                &["server_id", "user_id", "allowed"],
+            ),
+        },
+        Tool {
             name: "update_profile",
             desc: "Muda o perfil da pessoa (só o que vier): nome de exibição, mensagem pessoal e cores (#rrggbb, vazio volta ao padrão).",
             schema: obj(
@@ -2813,6 +2942,22 @@ pub(crate) fn tool_defs(ctx: &Ctx) -> Vec<Tool> {
             schema: obj(json!({ "server_id": { "type": "string" } }), &["server_id"]),
         });
         t.push(Tool {
+            name: "voice_moderate",
+            desc: "Modera alguém num canal de voz do servidor: silenciar (mute) ou tirar o silêncio (unmute) para todos, \
+                   ensurdecer (deafen: não ouve a chamada nem é ouvido) ou tirar (undeafen), desconectar da chamada \
+                   (disconnect) ou mover para outro canal de voz (move, com channel_id). Vale com as permissões de quem pede \
+                   (silenciar, desconectar, mover). Ninguém faz isso com o dono do servidor. A pessoa confirma antes.",
+            schema: obj(
+                json!({
+                    "server_id": { "type": "string" },
+                    "user_id": { "type": "string", "description": "Quem (o id vem de voice_channels ou get_server)" },
+                    "action": { "type": "string", "enum": ["mute", "unmute", "deafen", "undeafen", "disconnect", "move"] },
+                    "channel_id": { "type": "string", "description": "Para move: o canal de voz de destino" },
+                }),
+                &["server_id", "user_id", "action"],
+            ),
+        });
+        t.push(Tool {
             name: "call_quality",
             desc: "Os dados técnicos da chamada em que a pessoa está, medidos no aparelho dela no momento do pedido: o modo \
                    (malha P2P ou SFU) e o caminho da conexão com cada um (direto, ou pelo relay TURN), a latência até o servidor \
@@ -2826,19 +2971,69 @@ pub(crate) fn tool_defs(ctx: &Ctx) -> Vec<Tool> {
         t.push(Tool {
             name: "music_add",
             desc: "Põe na fila do canal de voz em que a pessoa está um link do YouTube ou do Spotify (vídeo, playlist, \
-                   faixa, álbum). A pessoa precisa estar numa chamada de canal de voz.",
+                   faixa, álbum). Pelo nome da música, ache o link antes com music_search. A pessoa precisa estar numa \
+                   chamada de canal de voz.",
             schema: obj(json!({ "url": { "type": "string" } }), &["url"]),
         });
         t.push(Tool {
-            name: "music_control",
-            desc: "Controla a música do canal de voz em que a pessoa está.",
+            name: "music_search",
+            desc: "Busca uma música pelo nome (e artista) no YouTube e no Spotify e devolve os links ranqueados por relevância \
+                   (o primeiro é o mais provável). Para tocar, passe o link escolhido a music_add.",
             schema: obj(
                 json!({
-                    "action": { "type": "string", "enum": ["pause", "resume", "skip", "previous", "restart", "clear", "remove"] },
+                    "query": { "type": "string", "description": "Nome da música, e o artista se souber" },
+                    "lang": { "type": "string", "enum": ["pt", "en"], "description": "Idioma da música (padrão pt)" },
+                }),
+                &["query"],
+            ),
+        });
+        t.push(Tool {
+            name: "music_control",
+            desc: "Controla a música do canal de voz em que a pessoa está: pausar, continuar, passar para a próxima (skip), \
+                   voltar para a anterior, recomeçar a atual, tirar uma música da fila (remove, com track_id), embaralhar a \
+                   fila (shuffle) ou limpar a fila inteira (clear). Os ids das músicas vêm de music_queue.",
+            schema: obj(
+                json!({
+                    "action": { "type": "string", "enum": ["pause", "resume", "skip", "previous", "restart", "clear", "remove", "shuffle"] },
                     "track_id": { "type": "string", "description": "Para remove/skip/restart de uma faixa específica" },
                 }),
                 &["action"],
             ),
+        });
+        t.push(Tool {
+            name: "music_queue",
+            desc: "A música do canal de voz em que a pessoa está: a que toca agora (pausada ou não), a fila na ordem (posição \
+                   1 = a próxima), com o id de cada uma e quem pôs, e as últimas que tocaram. Use antes de mexer na fila.",
+            schema: obj(json!({}), &[]),
+        });
+        t.push(Tool {
+            name: "music_move",
+            desc: "Muda a posição de uma música na fila do canal de voz (position 1 = a próxima a tocar; um número maior que \
+                   a fila leva para o fim). Música de outra pessoa precisa da permissão de tirar da fila a música dos outros.",
+            schema: obj(
+                json!({
+                    "track_id": { "type": "string", "description": "O id da música (de music_queue)" },
+                    "position": { "type": "integer", "description": "A nova posição (1 = a próxima)" },
+                }),
+                &["track_id", "position"],
+            ),
+        });
+        t.push(Tool {
+            name: "music_favorite",
+            desc: "Favorita (favorite true) ou tira das favoritas (favorite false) uma música, só para quem pede: a que toca \
+                   agora (sem track_id) ou uma da fila ou das que tocaram (track_id de music_queue).",
+            schema: obj(
+                json!({
+                    "track_id": { "type": "string" },
+                    "favorite": { "type": "boolean", "description": "Padrão true" },
+                }),
+                &[],
+            ),
+        });
+        t.push(Tool {
+            name: "music_favorites",
+            desc: "As músicas favoritas de quem pede (título, artista e o link: para tocar uma, passe o link a music_add).",
+            schema: obj(json!({}), &[]),
         });
     }
     if ctx.app_admin {
@@ -3326,8 +3521,131 @@ pub(crate) async fn execute(app: &Arc<App>, me: &User, token: &str, ctx: &Ctx, n
         }
         "send_notification" => notify(app, me, ctx, input).await,
         "music_add" => ws_result(app.hub.act_as(app, me, "music:add", json!({ "url": need(input, "url")? })).await),
+        "music_search" => {
+            let q = need(input, "query")?;
+            let lang = if input["lang"].as_str() == Some("en") { "en" } else { "pt" };
+            let found = crate::music::search::search(app, &q, lang).await?;
+            let list: Vec<Value> = found
+                .results
+                .iter()
+                .map(|h| json!({ "title": h.title, "artist": h.artist, "source": h.source, "link": h.url, "durationMs": h.duration_ms, "score": h.score }))
+                .collect();
+            Ok(json!({ "results": list }))
+        }
+        "music_queue" => {
+            let v = ws_result(app.hub.act_as(app, me, "music:queue", json!({})).await)?;
+            let item = |t: &Value| {
+                json!({
+                    "id": t["id"],
+                    "title": t["title"],
+                    "artist": t["artist"],
+                    "durationMs": t["durationMs"],
+                    "addedBy": t["addedBy"]["displayName"].as_str().map(crate::models::plain_text),
+                    "link": t["pageUrl"],
+                })
+            };
+            let queue: Vec<Value> = v["queue"].as_array().into_iter().flatten().enumerate().map(|(i, t)| {
+                let mut x = item(t);
+                x["position"] = json!(i + 1);
+                x
+            }).collect();
+            let current = v["current"].as_object().map(|c| {
+                let mut x = item(&c["track"]);
+                x["paused"] = json!(!c["pausedAt"].is_null());
+                x["loading"] = json!(c["startedAt"].is_null());
+                x
+            });
+            let history: Vec<Value> = v["history"].as_array().into_iter().flatten().take(10).map(item).collect();
+            Ok(json!({ "nowPlaying": current, "queue": queue, "recentlyPlayed": history }))
+        }
+        "music_move" => {
+            let track = id_of(input, "track_id")?;
+            let pos = input["position"].as_i64().ok_or("Falta o campo position")?.max(1) - 1;
+            ws_result(app.hub.act_as(app, me, "music:move", json!({ "trackId": track, "position": pos })).await)
+        }
+        "music_favorite" => {
+            let (channel, _) = app.hub.voice_of_user(&me.id).ok_or("A pessoa não está num canal de voz")?;
+            let id = text_of(input, "track_id");
+            let track = app.music.track(&channel, id.as_deref()).ok_or(if id.is_some() { "Essa música não está no canal" } else { "Nada tocando agora" })?;
+            let on = input["favorite"].as_bool().unwrap_or(true);
+            let t = serde_json::to_value(&track).map_err(|e| e.to_string())?;
+            crate::music::library::set_favorite(&app.db, &me.id, &t, on).await?;
+            let favorites = crate::music::library::favorites(&app.db, &me.id).await.unwrap_or_default();
+            // os apps abertos da pessoa atualizam a lista de favoritas
+            app.hub.to_user(&me.id, "music:favorites", json!({ "favorites": favorites }));
+            Ok(json!({ "ok": true, "track": track.title, "favorite": on }))
+        }
+        "music_favorites" => {
+            let list = crate::music::library::favorites(&app.db, &me.id).await.map_err(|e| e.to_string())?;
+            Ok(json!(list.iter().map(|t| json!({ "title": t["title"], "artist": t["artist"], "link": t["pageUrl"] })).collect::<Vec<_>>()))
+        }
+        "voice_moderate" => {
+            let (g, u) = (id_of(input, "server_id")?, id_of(input, "user_id")?);
+            let action = need(input, "action")?;
+            if !["mute", "unmute", "deafen", "undeafen", "disconnect", "move"].contains(&action.as_str()) {
+                return Err("Ação de moderação desconhecida".into());
+            }
+            let peer = app.hub.voice_peer_in_guild(&u, &g).ok_or("Essa pessoa não está num canal de voz deste servidor agora")?;
+            let mut d = json!({ "peerId": peer, "action": action });
+            if action == "move" {
+                d["channelId"] = json!(id_of(input, "channel_id")?);
+            }
+            ws_result(app.hub.act_as(app, me, "voice:moderate", d).await)
+        }
+        "edit_member_permissions" => {
+            let (g, u) = (id_of(input, "server_id")?, id_of(input, "user_id")?);
+            let names = |k: &str| -> Result<i64, String> {
+                let mut bits = 0;
+                for n in input[k].as_array().into_iter().flatten() {
+                    let n = n.as_str().unwrap_or_default();
+                    bits |= perm_bit(n).ok_or_else(|| format!("Permissão desconhecida: {n}"))?;
+                }
+                Ok(bits)
+            };
+            let (add, remove) = (names("add")?, names("remove")?);
+            if add == 0 && remove == 0 {
+                return Err("Diga quais permissões dar (add) ou tirar (remove)".into());
+            }
+            let row = app
+                .db
+                .query_one(
+                    "SELECT m.perms, m.custom, g.default_perms FROM guild_members m JOIN guilds g ON g.id = m.guild_id WHERE m.guild_id = ?1 AND m.user_id = ?2",
+                    [g.as_str(), u.as_str()],
+                    |r| Ok((r.get::<i64>(0)?, r.get::<i64>(1)? != 0, r.get::<i64>(2)?)),
+                )
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("Essa pessoa não é membro deste servidor")?;
+            let base = if row.1 { row.0 } else { row.2 };
+            let next = (base | add) & !remove;
+            let r = call(app, token, Method::PATCH, &format!("/api/guilds/{g}/members/{u}"), Some(json!({ "perms": next, "custom": true }))).await?;
+            let have: Vec<&str> = PERM_NAMES.iter().copied().filter(|n| perm_bit(n).is_some_and(|b| next & b != 0)).collect();
+            Ok(json!({ "ok": true, "result": r, "permissoesDaListaPersonalizada": have }))
+        }
+        "assistant_access" => {
+            let (g, u) = (id_of(input, "server_id")?, id_of(input, "user_id")?);
+            let allowed = input["allowed"].as_bool().ok_or("Falta o campo allowed")?;
+            let cur = get_(app, token, &format!("/api/agent/voice/guilds/{g}")).await?;
+            if cur["admin"] != json!(true) {
+                return Err("Só administradores do servidor liberam ou proíbem o assistente".into());
+            }
+            let mut ids: Vec<String> = cur["blocked"].as_array().into_iter().flatten().filter_map(|b| b["id"].as_str().map(str::to_string)).collect();
+            ids.retain(|i| i != &u);
+            if !allowed {
+                ids.push(u.clone());
+            }
+            let r = call(app, token, Method::PUT, &format!("/api/agent/voice/guilds/{g}"), Some(json!({ "blocked": ids }))).await?;
+            let now_blocked = r["blocked"].as_array().into_iter().flatten().any(|b| b["id"] == json!(u));
+            if !allowed && !now_blocked {
+                return Err("Não deu para proibir essa pessoa (o dono do servidor não pode ser proibido, e só membros entram na lista)".into());
+            }
+            Ok(json!({ "ok": true, "allowed": !now_blocked }))
+        }
         "music_control" => {
             let action = need(input, "action")?;
+            if action == "shuffle" {
+                return ws_result(app.hub.act_as(app, me, "music:shuffle", json!({})).await);
+            }
             if !["pause", "resume", "skip", "previous", "restart", "clear", "remove"].contains(&action.as_str()) {
                 return Err("Ação de música desconhecida".into());
             }
@@ -3475,7 +3793,10 @@ async fn name_of(app: &App, table: &str, id: &str) -> Option<String> {
 const NOT_SCHEDULABLE: [&str; 5] = ["schedule_message", "schedule_action", "schedule_task", "cancel_scheduled", "list_scheduled"];
 /// Numa tarefa do assistente (que roda sozinha, sem a pessoa para confirmar), o que apaga, tira do servidor ou
 /// mexe em permissões não roda: isso vai como ação exata (`schedule_action`), que a pessoa confirmou como é.
-const NOT_IN_TASKS: [&str; 8] = ["edit_message", "delete_message", "delete_channel", "delete_server", "leave_server", "delete_file", "delete_role", "set_member_permissions"];
+const NOT_IN_TASKS: [&str; 10] = [
+    "edit_message", "delete_message", "delete_channel", "delete_server", "leave_server", "delete_file", "delete_role", "set_member_permissions",
+    "edit_member_permissions", "assistant_access",
+];
 
 /// A repetição pedida (minutos), se esta pessoa pode repetir (veja `Ctx::can_repeat`).
 fn repeat_of(ctx: &Ctx, input: &Value) -> Result<Option<i64>, String> {
@@ -3722,6 +4043,7 @@ pub(crate) async fn describe(app: &App, name: &str, input: &Value) -> String {
         }
     };
     let server = |id: String| async move { name_of(app, "guilds", &id).await.unwrap_or_else(|| "um servidor".into()) };
+    let person = |id: String| async move { name_of(app, "users", &id).await.unwrap_or_else(|| "alguém".into()) };
     match name {
         "get_me" => "Consultar a sua conta".into(),
         "list_servers" => "Ver os seus servidores".into(),
@@ -3825,6 +4147,29 @@ pub(crate) async fn describe(app: &App, name: &str, input: &Value) -> String {
         "send_notification" => format!("Mandar a notificação {}", quote(&s("title"), 40)),
         "music_add" => "Pôr música na fila".into(),
         "music_control" => "Controlar a música".into(),
+        "music_queue" => "Ver a fila de músicas".into(),
+        "music_search" => format!("Buscar a música {}", quote(&s("query"), 50)),
+        "music_move" => "Mudar a posição de uma música na fila".into(),
+        "music_favorite" => if input["favorite"].as_bool() == Some(false) { "Tirar uma música das favoritas".into() } else { "Favoritar uma música".into() },
+        "music_favorites" => "Ver as músicas favoritas".into(),
+        "voice_moderate" => {
+            let what = match s("action").as_str() {
+                "mute" => "Silenciar para todos",
+                "unmute" => "Tirar o silêncio de",
+                "deafen" => "Ensurdecer",
+                "undeafen" => "Tirar a surdez de",
+                "disconnect" => "Desconectar da voz",
+                _ => "Mover de canal",
+            };
+            format!("{what} {} em {}", person(s("user_id")).await, server(s("server_id")).await)
+        }
+        "edit_member_permissions" => format!("Mudar as permissões de {} em {}", person(s("user_id")).await, server(s("server_id")).await),
+        "assistant_access" => format!(
+            "{} {} de usar o assistente em {}",
+            if input["allowed"].as_bool() == Some(false) { "Proibir" } else { "Liberar" },
+            person(s("user_id")).await,
+            server(s("server_id")).await
+        ),
         "app_stats" => "Ver as estatísticas do app".into(),
         "app_server_members" => format!("Ver os membros de {}", server(s("server_id")).await),
         _ => name.to_string(),

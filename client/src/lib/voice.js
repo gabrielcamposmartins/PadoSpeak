@@ -275,6 +275,14 @@ export class VoiceClient {
       this.onNotice?.(muted ? `${by.displayName} silenciou você para todos neste canal.` : `${by.displayName} tirou o seu silêncio.`);
       this.changed();
     });
+    // Um moderador me ensurdeceu (ou tirou) para todos: não ouço a chamada e a minha voz não sai.
+    on('voice:server-deafen', ({ deafened, by }) => {
+      this.state.serverDeafened = deafened;
+      this.peers.forEach((p) => this.applyAudio(p));
+      this.applyMicEnabled();
+      this.onNotice?.(deafened ? `${by.displayName} ensurdeceu você neste canal.` : `${by.displayName} tirou a sua surdez.`);
+      this.changed();
+    });
     on('disconnected', () => this.suspend());
     // Quando a chamada deste canal começou (volta junto se o servidor reiniciar: o contador continua).
     on('voice:channel', (d) => {
@@ -1442,7 +1450,7 @@ export class VoiceClient {
    */
   applyAudio(peer) {
     // A voz some se eu silenciei a pessoa para mim ou se um moderador a silenciou para todos.
-    const voiceOff = this.localMutes.has(peer.info.user?.id) || Boolean(peer.info.serverMuted);
+    const voiceOff = this.localMutes.has(peer.info.user?.id) || Boolean(peer.info.serverMuted) || Boolean(peer.info.serverDeafened);
     // Toca pelo caminho em uso (malha ou SFU); o outro fica mudo, para não ouvir duas vezes na troca.
     const viaMesh = this.playsMesh(peer);
     peer.playing = viaMesh ? 'mesh' : 'sfu';
@@ -1452,7 +1460,7 @@ export class VoiceClient {
       for (const [streamId, el] of els) {
         const isScreen = streamId === peer.info.screenStreamId;
         const inUse = (path === 'mesh') === (isScreen ? screenViaMesh : viaMesh);
-        const off = !inUse || this.state.deafened || (isScreen ? peer.streamMuted : voiceOff);
+        const off = !inUse || this.state.deafened || this.state.serverDeafened || (isScreen ? peer.streamMuted : voiceOff);
         const volume = isScreen ? peer.streamVolume : peer.volume;
         const key = path === 'mesh' ? streamId : `sfu:${streamId}`;
         const boost = volume > 1 ? this.boost(peer, key, el) : null;
@@ -1632,7 +1640,7 @@ export class VoiceClient {
   // ---------- Controles locais ----------
 
   applyMicEnabled() {
-    const enabled = !this.state.muted && !this.state.deafened && !this.state.serverMuted;
+    const enabled = !this.state.muted && !this.state.deafened && !this.state.serverMuted && !this.state.serverDeafened;
     for (const s of [this.rawMic, this.mic]) s?.getAudioTracks().forEach((t) => (t.enabled = enabled));
   }
 
@@ -2444,6 +2452,7 @@ export class VoiceClient {
       muted: s.muted,
       deafened: s.deafened,
       serverMuted: Boolean(s.serverMuted),
+      serverDeafened: Boolean(s.serverDeafened),
       micAvailable: s.micAvailable,
       noiseSuppression: Boolean(this.nsPipe),
       error: s.error,
@@ -2482,6 +2491,7 @@ export class VoiceClient {
           muted: Boolean(p.info.muted),
           deafened: Boolean(p.info.deafened),
           serverMuted: Boolean(p.info.serverMuted),
+          serverDeafened: Boolean(p.info.serverDeafened),
           hand: Boolean(p.info.hand),
           localMuted: this.localMutes.has(p.info.user?.id),
           volume: p.volume,

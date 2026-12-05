@@ -169,6 +169,23 @@ CREATE TABLE IF NOT EXISTS agent_usage (
   web_searches INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (user_id, day, own)
 );
+-- Registro das conversas com o assistente do servidor (na chamada e com @assistente), para os administradores do
+-- servidor: o pedido, a resposta e as ferramentas usadas. Cada servidor guarda os últimos (veja `crate::voice_agent`).
+CREATE TABLE IF NOT EXISTS agent_server_log (
+  id TEXT PRIMARY KEY,
+  guild_id TEXT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
+  channel_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  source TEXT NOT NULL,
+  question TEXT NOT NULL,
+  answer TEXT NOT NULL DEFAULT '',
+  tools TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'ok',
+  detail TEXT,
+  ms INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS agent_server_log_guild ON agent_server_log(guild_id, created_at);
 CREATE TABLE IF NOT EXISTS poll_votes (
   message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

@@ -113,6 +113,19 @@ pub async fn youtube_json(tools: &Tools, url: &str, playlist: bool) -> Result<Va
     serde_json::from_slice(&stdout).map_err(|e| format!("yt-dlp devolveu JSON inválido: {e}"))
 }
 
+/// Busca no YouTube pelo yt-dlp (`ytsearchN:termo`), em JSON (uma lista com título, canal, duração e visualizações
+/// de cada vídeo). O nó de mídia também usa (`music.search`).
+pub async fn youtube_search_json(tools: &Tools, q: &str, n: usize) -> Result<Value, String> {
+    let q: String = q.chars().filter(|c| !c.is_control()).take(200).collect();
+    let q = q.trim();
+    if q.is_empty() {
+        return Err("Busca vazia".into());
+    }
+    let url = format!("ytsearch{}:{q}", n.clamp(1, 20));
+    let stdout = tools.run(&["-J", "--flat-playlist", &url], Duration::from_secs(40)).await.map_err(|e| format!("YouTube: {e}"))?;
+    serde_json::from_slice(&stdout).map_err(|e| format!("yt-dlp devolveu JSON inválido: {e}"))
+}
+
 pub async fn youtube(tools: &Tools, url: &str, playlist: bool) -> Result<Vec<Track>, String> {
     Ok(parse_youtube_json(&youtube_json(tools, url, playlist).await?))
 }

@@ -132,6 +132,11 @@ export async function openMic(deviceId) {
 let queue = Promise.resolve();
 const current = new Set();
 
+/** Muda o volume do que o assistente está falando agora (o das próximas falas vem de `playSpeech`). */
+export function setSpeechVolume(volume) {
+  for (const c of current) c.setVolume?.(volume);
+}
+
 /** Para tudo o que o assistente está falando (e a fila). */
 export function stopSpeech() {
   for (const c of current) c.stop();
@@ -165,6 +170,9 @@ export function playSpeech(url, { token, volume = 1, onStart } = {}) {
         resolve();
       };
       const handle = {
+        setVolume(v) {
+          gain.gain.setTargetAtTime(Math.max(0, Math.min(1.5, v)), ac.currentTime, 0.03);
+        },
         stop() {
           ctl.abort();
           for (const s of sources) {

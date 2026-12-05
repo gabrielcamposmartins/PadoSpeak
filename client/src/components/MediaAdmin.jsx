@@ -204,6 +204,80 @@ function NodeRow({ node, index, count, ro, onChanged, onCode }) {
   );
 }
 
+/**
+ * A busca de músicas pelo nome (aba Música, "toque …" falado, assistente) usa o YouTube sem chave e, com as
+ * credenciais de um app do Spotify (developer.spotify.com, grátis), também o Spotify. Veja server/src/music/search.rs.
+ */
+function SpotifySearch() {
+  const st = useStore.getState();
+  const [info, setInfo] = useState(null);
+  const [id, setId] = useState('');
+  const [secret, setSecret] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    st.api()
+      .get('/api/admin/music/spotify')
+      .then(setInfo)
+      .catch(() => setInfo(null));
+  }, []);
+  if (!info) return null;
+  const put = async (body, msg) => {
+    setBusy(true);
+    try {
+      await st.api().put('/api/admin/music/spotify', body);
+      setInfo(await st.api().get('/api/admin/music/spotify'));
+      setId('');
+      setSecret('');
+      st.notify(msg, 'info');
+    } catch (e) {
+      st.notify(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form
+      className="field ma-spotify"
+      onSubmit={(e) => {
+        e.preventDefault();
+        put({ clientId: id.trim(), clientSecret: secret.trim() }, 'Busca no Spotify ligada');
+      }}
+    >
+      <span>
+        <Music size={13} /> Busca no Spotify {info.configured ? `(ligada: Client ID ${info.idHint})` : '(desligada: a busca de músicas mostra só o YouTube)'}
+      </span>
+      {info.owner && (
+        <>
+          <div className="ma-spotify-row">
+            <input value={id} onChange={(e) => setId(e.target.value)} placeholder="Client ID" autoComplete="off" spellCheck={false} disabled={busy} aria-label="Client ID do Spotify" />
+            <input
+              type="password"
+              value={secret}
+              onChange={(e) => setSecret(e.target.value)}
+              placeholder="Client Secret"
+              autoComplete="off"
+              disabled={busy}
+              aria-label="Client Secret do Spotify"
+            />
+            <button className="btn small-btn" disabled={busy || !id.trim() || !secret.trim()}>
+              {busy ? 'Testando…' : 'Salvar'}
+            </button>
+            {info.configured && (
+              <button type="button" className="btn small-btn" disabled={busy} onClick={() => put({ clientId: '', clientSecret: '' }, 'Busca no Spotify desligada')}>
+                Desligar
+              </button>
+            )}
+          </div>
+          <small className="check-hint">
+            Crie um app em developer.spotify.com (Dashboard → Create app, grátis) e cole o Client ID e o Client Secret. O teste roda antes de
+            salvar.
+          </small>
+        </>
+      )}
+    </form>
+  );
+}
+
 export default function MediaAdmin() {
   const st = useStore.getState();
   const [data, setData] = useState(null);
@@ -338,6 +412,7 @@ export default function MediaAdmin() {
               ))}
             </select>
           </label>
+          <SpotifySearch />
         </section>
       </div>
       <h4 className="ma-title">
