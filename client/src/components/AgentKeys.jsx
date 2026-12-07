@@ -72,7 +72,8 @@ export default function AgentKeys({ scope = 'me' }) {
   if (!info) return null;
   const canEdit = admin ? info.canEdit : true;
   const keys = info.keys || [];
-  const ownActive = !admin && Boolean(info.active);
+  const localActive = !admin && info.active === 'local';
+  const ownActive = !admin && Boolean(info.active) && !localActive;
   const activeKey = keys.find((k) => k.active);
   // o provedor de onde vem o modelo (a chave em uso)
   const provider = admin ? info.provider || 'anthropic' : activeKey?.provider || 'anthropic';
@@ -118,7 +119,8 @@ export default function AgentKeys({ scope = 'me' }) {
     run(() => api().put(paths.view, { model: m }), m ? `Modelo: ${m}` : 'Modelo padrão');
   };
 
-  const modelEditable = canEdit && (admin || ownActive);
+  // o servidor de modelos serve só o modelo que ele carregou
+  const modelEditable = canEdit && (admin || ownActive) && !activeKey?.local;
   const name = `agent-key-${scope}`;
   // a lista do seletor: os modelos da chave, mais o atual se ele não estiver nela
   const current = admin ? info.model : model;
@@ -158,7 +160,7 @@ export default function AgentKeys({ scope = 'me' }) {
         {!admin && (
           <KeyRow
             name={name}
-            active={!ownActive}
+            active={!ownActive && !localActive}
             disabled={busy}
             onPick={() => choose('')}
             icon={<Building2 size={18} />}
@@ -173,6 +175,18 @@ export default function AgentKeys({ scope = 'me' }) {
             }
           />
         )}
+        {!admin && info.localKey && (
+          <KeyRow
+            name={name}
+            active={localActive}
+            disabled={busy}
+            onPick={() => choose('local')}
+            icon={<Cpu size={18} />}
+            title={info.localKey.label}
+            tag="local"
+            sub={`O LLM do servidor de modelos do app · ${info.localKey.model}`}
+          />
+        )}
         {keys.map((k) => (
           <KeyRow
             key={k.id}
@@ -180,13 +194,13 @@ export default function AgentKeys({ scope = 'me' }) {
             active={k.active}
             disabled={busy || !canEdit}
             onPick={() => choose(k.id)}
-            icon={k.env ? <Server size={18} /> : <KeyRound size={18} />}
+            icon={k.env ? <Server size={18} /> : k.local ? <Cpu size={18} /> : <KeyRound size={18} />}
             title={k.label}
             hint={shown[k.id] || k.hint}
             revealed={Boolean(shown[k.id])}
             sub={[k.providerName, k.model || (k.active ? current : '') || 'modelo do painel', k.baseUrl].filter(Boolean).join(' · ')}
           >
-            {canEdit && (
+            {canEdit && !k.local && (
               <span className="agent-key-tools">
                 <button
                   type="button"
@@ -209,6 +223,12 @@ export default function AgentKeys({ scope = 'me' }) {
             )}
           </KeyRow>
         ))}
+        {admin && info.localOffline && (
+          <p className="kv">
+            O servidor de modelos está marcado como padrão, mas não está respondendo agora (o LLM da máquina do nó de mídia está desligado, ou o nó caiu). Enquanto
+            isso, vale a próxima chave.
+          </p>
+        )}
         {!keys.length && (
           <p className="agent-keys-empty">
             {admin ? 'Nenhuma chave ainda. Sem chave, o assistente não funciona, mesmo ligado.' : 'Você ainda não pôs nenhuma chave sua.'}

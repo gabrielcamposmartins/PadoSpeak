@@ -724,6 +724,32 @@ ALTER TABLE guilds ADD COLUMN guests INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN guest_until INTEGER;
 "#,
     ),
+    (
+        32,
+        r#"
+-- O que o assistente usa nas chamadas de voz (escolha de cada pessoa, no botão do modelo da janela do assistente):
+-- vazio = o mesmo da conversa; `app` = a chave do app; `local` = o servidor de modelos do nó de mídia; ou o id de
+-- uma chave própria. `key_id` (já existente) é o da conversa e também aceita `local`.
+ALTER TABLE agent_prefs ADD COLUMN voice_key TEXT;
+"#,
+    ),
+    (
+        33,
+        r#"
+-- O raciocínio e o contexto do assistente, escolhidos por cada pessoa para a conversa e para a voz (JSON:
+-- {"chat": {"thinking": "auto|on|off", "context": tokens}, "voice": {...}}; vazio = automático nos dois).
+ALTER TABLE agent_prefs ADD COLUMN tuning TEXT;
+"#,
+    ),
+    (
+        34,
+        r#"
+-- Tarefas agendadas pelo assistente do servidor (canais de voz e @assistente): o servidor de onde veio o pedido. A
+-- tarefa roda em nome de quem pediu (com as permissões dela), e a do assistente usa o assistente desse servidor (o do
+-- dono), como no pedido; vazio = pelo assistente da própria pessoa.
+ALTER TABLE agent_jobs ADD COLUMN guild_id TEXT;
+"#,
+    ),
 ];
 
 impl Db {

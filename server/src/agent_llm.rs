@@ -24,6 +24,9 @@ const FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 pub const ANTHROPIC: &str = "anthropic";
 /// Qualquer outro serviço no formato da OpenAI, no endereço que o dono do app digitar (um Ollama, um vLLM, um proxy).
 pub const CUSTOM: &str = "custom";
+/// O LLM do servidor de modelos (veja `crate::local_llm`): sem chave, direto ou pelo nó de mídia. Não entra na
+/// lista para pôr chaves; aparece sozinho quando responde.
+pub const LOCAL: &str = "local";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
@@ -83,6 +86,7 @@ pub const PRESETS: &[Preset] = &[
     openai("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "openrouter.ai, em Keys", "sk-or-…"),
     openai("together", "Together AI", "https://api.together.xyz/v1", "api.together.ai, em API Keys", ""),
     openai(CUSTOM, "Outro (compatível com a OpenAI)", "", "o painel do serviço", ""),
+    Preset { extra: crate::local_llm::EXTRA, ..openai(LOCAL, "Servidor de modelos", "", "", "") },
 ];
 
 pub fn preset(id: &str) -> Option<&'static Preset> {
@@ -100,7 +104,7 @@ pub fn presets_view(with_custom: bool) -> Value {
     Value::Array(
         PRESETS
             .iter()
-            .filter(|p| with_custom || p.id != CUSTOM)
+            .filter(|p| (with_custom || p.id != CUSTOM) && p.id != LOCAL)
             .map(|p| json!({ "id": p.id, "name": p.name, "console": p.console, "placeholder": p.placeholder, "custom": p.id == CUSTOM, "webSearch": p.kind == Kind::Anthropic }))
             .collect(),
     )
@@ -136,6 +140,142 @@ pub struct Resolved {
     pub provider: String,
     /// O endereço da API, já resolvido.
     pub base: String,
+    /// No provedor `local`: por onde chegar ao LLM (direto ou pelo nó de mídia).
+    pub local: Option<LocalVia>,
+    /// O raciocínio e o contexto escolhidos pela pessoa (para a conversa ou para a voz).
+    pub tuning: Tuning,
+}
+
+/// O raciocínio (thinking) do modelo: o padrão de cada provedor, ligado ou desligado.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Thinking {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl Thinking {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" | "" => Some(Self::Auto),
+            "on" => Some(Self::On),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// O que a pessoa ajustou para um uso (a conversa ou a voz): o raciocínio e o contexto (o máximo de tokens que vai em
+/// cada pedido; 0 = automático: o que o modelo aguenta, ou tudo, se ele não diz).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Tuning {
+    pub thinking: Thinking,
+    pub context: u32,
+}
+
+/// Os contextos que dá para escolher (tokens; 0 = automático).
+pub const CONTEXT_CHOICES: [u32; 8] = [0, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
+
+/// O provedor deixa ligar e desligar o raciocínio pelo pedido (nos outros, quem decide é o modelo escolhido).
+pub fn thinking_switch(provider: &str) -> bool {
+    provider == ANTHROPIC || provider == LOCAL
+}
+
+/// Tokens de um pedaço do pedido, por cima (o JSON com aspas e escapes conta mais que o texto): ~3 caracteres por
+/// token, o que dá folga nos tokenizadores de hoje, em português e em inglês.
+fn tokens(v: &Value) -> usize {
+    if v.is_null() {
+        return 0;
+    }
+    v.to_string().chars().count() / 3 + 1
+}
+
+/// Uma mensagem da pessoa com texto (não só a resposta de uma ferramenta): onde dá para começar a conversa.
+fn is_person(m: &Value) -> bool {
+    m["role"] == "user" && (m["content"].is_string() || m["content"].as_array().is_some_and(|a| a.iter().any(|b| b["type"] == "text")))
+}
+
+const TRIMMED_NOTE: &str = "(As mensagens mais antigas desta conversa ficaram de fora deste pedido para caber no limite de contexto do modelo.)";
+
+/// Corta o começo da conversa para o pedido caber em `budget` tokens, deixando `reserve` para a resposta. Só corta
+/// numa mensagem da pessoa (as chamadas de ferramenta e as respostas delas ficam juntas) e avisa o modelo do corte.
+/// `budget` 0: sem limite. Devolve o pedido e quantas mensagens saíram; `Err(tokens)`: nem o pedido atual (com as
+/// ferramentas e o texto de sistema) cabe.
+pub fn fit_context(body: &Value, budget: usize, reserve: usize) -> Result<(Value, usize), usize> {
+    if budget == 0 {
+        return Ok((body.clone(), 0));
+    }
+    let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+    let fixed = tokens(&body["system"]) + tokens(&body["tools"]) + reserve;
+    let sizes: Vec<usize> = msgs.iter().map(tokens).collect();
+    let total: usize = fixed + sizes.iter().sum::<usize>();
+    if total <= budget {
+        return Ok((body.clone(), 0));
+    }
+    let current = msgs.iter().rposition(is_person).unwrap_or(0);
+    let note = TRIMMED_NOTE.chars().count() / 3 + 1;
+    for start in (1..=current).filter(|&i| is_person(&msgs[i])) {
+        let need = fixed + note + sizes[start..].iter().sum::<usize>();
+        if need > budget {
+            continue;
+        }
+        let mut kept = msgs[start..].to_vec();
+        // a primeira que fica: sem respostas de ferramentas cujas chamadas saíram, e com o aviso do corte
+        let first = &mut kept[0];
+        let mut blocks: Vec<Value> = match &first["content"] {
+            Value::String(t) => vec![json!({ "type": "text", "text": t })],
+            Value::Array(a) => a.iter().filter(|b| b["type"] != "tool_result").cloned().collect(),
+            _ => Vec::new(),
+        };
+        blocks.insert(0, json!({ "type": "text", "text": TRIMMED_NOTE }));
+        first["content"] = Value::Array(blocks);
+        let mut out = body.clone();
+        out["messages"] = Value::Array(kept);
+        return Ok((out, start));
+    }
+    Err(fixed + sizes[current..].iter().sum::<usize>())
+}
+
+/// O ajuste de raciocínio num pedido no formato da OpenAI (só onde dá para ligar e desligar).
+fn tune_openai(req: &mut Value, using: &Resolved) {
+    if using.provider == LOCAL && using.tuning.thinking == Thinking::On {
+        // ligado: com a amostragem que a Qwen recomenda para o modo de raciocínio
+        req["chat_template_kwargs"] = json!({ "enable_thinking": true });
+        req["temperature"] = json!(1.0);
+        req["top_p"] = json!(0.95);
+    }
+}
+
+/// O caminho até o LLM do servidor de modelos, para um pedido.
+#[derive(Clone)]
+pub struct LocalVia {
+    pub registry: std::sync::Arc<crate::media::registry::Registry>,
+    pub route: crate::local_llm::Route,
+    /// Quantos tokens cabem num pedido (0 = ele não informou).
+    pub ctx: u32,
+}
+
+impl Resolved {
+    /// O máximo de tokens de um pedido: o escolhido pela pessoa, sem passar do que o servidor de modelos aguenta.
+    /// Devolve o limite e se quem limita é o servidor de modelos.
+    pub fn budget(&self) -> (usize, bool) {
+        let server = self.local.as_ref().map_or(0, |l| l.ctx as usize);
+        let chosen = self.tuning.context as usize;
+        match (chosen, server) {
+            (0, s) => (s, s > 0),
+            (c, s) if s > 0 && s < c => (s, true),
+            (c, _) => (c, false),
+        }
+    }
 }
 
 impl Resolved {
@@ -176,6 +316,53 @@ fn error_detail(v: &Value) -> String {
 /// Manda um pedido (no formato da Anthropic) ao provedor e devolve a resposta no formato da Anthropic.
 pub async fn call(http: &reqwest::Client, using: &Resolved, body: &Value) -> Result<Value, Failure> {
     let kind = using.kind();
+    // o contexto: a conversa antiga sai para o pedido caber (no automático, só onde o limite é conhecido)
+    let (budget, by_server) = using.budget();
+    let reserve = if using.tuning.thinking == Thinking::On { 4096 } else { 1536 }.min(budget / 4);
+    let (mut body, dropped) = fit_context(body, budget, reserve).map_err(|need| {
+        let whose = if by_server { "do servidor de modelos" } else { "escolhido para o assistente" };
+        let fix = if by_server {
+            "Aumente o contexto no servidor de modelos."
+        } else {
+            "Escolha um contexto maior no botão do modelo, no topo do assistente."
+        };
+        Failure {
+            status: 413,
+            detail: format!("~{need} tokens, limite {budget}"),
+            message: format!("O pedido do assistente (cerca de {need} tokens, com as ferramentas) não cabe no contexto de {budget} tokens {whose}. {fix}"),
+        }
+    })?;
+    if dropped > 0 {
+        eprintln!("assistente: {dropped} mensagens antigas ficaram de fora para caber em {budget} tokens");
+    }
+    if kind == Kind::Anthropic && using.tuning.thinking == Thinking::Off {
+        if let Some(o) = body.as_object_mut() {
+            o.remove("thinking");
+        }
+    }
+    let body = &body;
+    if let Some(via) = &using.local {
+        let mut req = to_openai(body, LOCAL);
+        tune_openai(&mut req, using);
+        let (status, v) = crate::local_llm::send(&via.registry, &via.route, &req).await.map_err(|e| {
+            eprintln!("assistente: o LLM do servidor de modelos não respondeu: {e}");
+            Failure::plain(if e == "timeout" { "O servidor de modelos demorou demais para responder." } else { "O servidor de modelos não respondeu agora. Tente de novo." })
+        })?;
+        if (200..300).contains(&status) && v["choices"].is_array() {
+            return Ok(from_openai(&v, LOCAL));
+        }
+        let detail = error_detail(&v);
+        eprintln!("assistente: o servidor de modelos respondeu {status}: {detail}");
+        let message = match status {
+            400 if detail.contains("context") || detail.contains("exceed") => format!(
+                "O pedido não coube no contexto do servidor de modelos ({}). Aumente o contexto no servidor de modelos ou escolha um contexto menor no botão do modelo.",
+                detail.split(" exceeds").next().unwrap_or(&detail).trim_start_matches("request ").trim()
+            ),
+            503 => "O modelo do servidor de modelos ainda está carregando. Tente de novo em instantes.".into(),
+            _ => format!("O servidor de modelos não conseguiu responder (erro {status})."),
+        };
+        return Err(Failure { status, detail, message });
+    }
     let req = match kind {
         Kind::Anthropic => {
             let mut body = body.clone();
@@ -189,11 +376,11 @@ pub async fn call(http: &reqwest::Client, using: &Resolved, body: &Value) -> Res
                 .header("content-type", "application/json")
                 .body(body.to_string())
         }
-        Kind::OpenAi => http
-            .post(format!("{}/chat/completions", using.base))
-            .bearer_auth(&using.key)
-            .header("content-type", "application/json")
-            .body(to_openai(body, &using.provider).to_string()),
+        Kind::OpenAi => {
+            let mut req = to_openai(body, &using.provider);
+            tune_openai(&mut req, using);
+            http.post(format!("{}/chat/completions", using.base)).bearer_auth(&using.key).header("content-type", "application/json").body(req.to_string())
+        }
     };
     let res = req
         .send()
@@ -563,6 +750,51 @@ pub fn from_openai(res: &Value, provider: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corta_a_conversa_antiga_para_caber() {
+        let big = "x".repeat(3000); // ~1000 tokens
+        let body = json!({
+            "system": "s",
+            "tools": [],
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": big }] },
+                { "role": "assistant", "content": [{ "type": "tool_use", "id": "t1", "name": "a", "input": {} }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": big }] },
+                { "role": "assistant", "content": [{ "type": "text", "text": "ok" }] },
+                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "velho" }, { "type": "text", "text": big }] },
+                { "role": "assistant", "content": [{ "type": "text", "text": "ok" }] },
+                { "role": "user", "content": [{ "type": "text", "text": "agora" }] },
+            ],
+        });
+        // sem limite, ou cabendo: igual
+        assert_eq!(fit_context(&body, 0, 0).unwrap().1, 0);
+        assert_eq!(fit_context(&body, 100_000, 500).unwrap().1, 0);
+        // apertado: começa numa mensagem da pessoa, sem a resposta de ferramenta órfã, com o aviso
+        let (out, dropped) = fit_context(&body, 1700, 200).unwrap();
+        assert_eq!(dropped, 4);
+        let first = &out["messages"][0];
+        assert_eq!(first["role"], "user");
+        assert!(first["content"].as_array().unwrap().iter().all(|b| b["type"] != "tool_result"));
+        assert_eq!(first["content"][0]["text"], TRIMMED_NOTE);
+        assert_eq!(out["messages"].as_array().unwrap().len(), 3);
+        // mais apertado: só o pedido atual
+        let (out, dropped) = fit_context(&body, 400, 200).unwrap();
+        assert_eq!((dropped, out["messages"].as_array().unwrap().len()), (6, 1));
+        // nem o pedido atual cabe
+        assert!(fit_context(&body, 150, 200).is_err());
+    }
+
+    #[test]
+    fn limite_do_contexto() {
+        let mut r = Resolved { key: String::new(), model: "m".into(), own: false, provider: "deepseek".into(), base: String::new(), local: None, tuning: Tuning::default() };
+        assert_eq!(r.budget(), (0, false), "automático sem limite conhecido: tudo");
+        r.tuning.context = 16384;
+        assert_eq!(r.budget(), (16384, false));
+        assert!(thinking_switch(ANTHROPIC) && thinking_switch(LOCAL) && !thinking_switch("deepseek"));
+        assert_eq!(Thinking::parse("off"), Some(Thinking::Off));
+        assert_eq!(Thinking::parse("x"), None);
+    }
 
     fn convo() -> Value {
         json!({

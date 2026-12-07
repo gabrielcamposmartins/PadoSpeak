@@ -719,7 +719,7 @@ fn release_floor(channel: &str, user: &str) -> bool {
 
 async fn guild_view(app: &App, guild_id: &str, me: &User) -> Value {
     let g = guild_settings(app, guild_id).await;
-    let ready = agent::server_ready(app, guild_id).await;
+    let ready = agent::server_ready(app, guild_id, true).await;
     let owner = agent::server_owner(app, guild_id).await.is_some_and(|o| o.id == me.id);
     let admin = member_perms(app, guild_id, &me.id).await.ok().flatten().is_some_and(|p| perm::has(p, perm::ADMIN));
     // a lista de bloqueio com os nomes, só para quem administra
@@ -1275,7 +1275,7 @@ async fn call_access(app: &App, user: &User, channel: &str) -> Option<CallAccess
         return None;
     }
     let g = guild_settings(app, &guild).await;
-    let ask = agent::enabled(app).await && g.enabled && !g.blocks(&user.id) && agent::server_ready(app, &guild).await.is_ok();
+    let ask = agent::enabled(app).await && g.enabled && !g.blocks(&user.id) && agent::server_ready(app, &guild, true).await.is_ok();
     let triggers = !g.triggers.is_empty();
     let music = g.music_voice
         && !g.music_words.is_empty()

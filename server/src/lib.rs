@@ -22,6 +22,7 @@ pub mod guests;
 pub mod host;
 pub mod hub;
 pub mod lan;
+pub mod local_llm;
 pub mod logs;
 pub mod media;
 pub mod model_files;

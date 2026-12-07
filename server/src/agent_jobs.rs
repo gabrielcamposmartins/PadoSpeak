@@ -44,6 +44,9 @@ pub struct NewJob<'a> {
     pub label: &'a str,
     /// Fuso da pessoa (minutos).
     pub tz: i64,
+    /// Pedida ao assistente do servidor (veja `crate::voice_agent`): o servidor. Roda pelo assistente dele, e não pelo
+    /// da pessoa (que pode nem ter um).
+    pub guild_id: Option<&'a str>,
 }
 
 /// Agenda uma tarefa (`run_at` em ms, UTC).
@@ -82,8 +85,8 @@ pub async fn create(app: &App, me: &User, job: NewJob<'_>) -> Result<Value, Stri
     let run_at = job.run_at.max(now);
     app.db
         .execute(
-            "INSERT INTO agent_jobs (id, user_id, channel_id, content, run_at, repeat_min, label, created_at, kind, tz) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO agent_jobs (id, user_id, channel_id, content, run_at, repeat_min, label, created_at, kind, tz, guild_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             libsql::params![
                 id.as_str(),
                 me.id.as_str(),
@@ -94,7 +97,8 @@ pub async fn create(app: &App, me: &User, job: NewJob<'_>) -> Result<Value, Stri
                 label.as_str(),
                 now,
                 job.kind,
-                job.tz
+                job.tz,
+                job.guild_id
             ],
         )
         .await
@@ -222,6 +226,7 @@ struct Due {
     kind: String,
     label: String,
     tz: i64,
+    guild_id: Option<String>,
 }
 
 async fn run_due(app: &Arc<App>) {
@@ -232,7 +237,7 @@ async fn run_due(app: &Arc<App>) {
     let due = app
         .db
         .query_all(
-            "SELECT id, user_id, channel_id, content, run_at, repeat_min, errors, kind, label, tz FROM agent_jobs WHERE run_at <= ?1 ORDER BY run_at LIMIT 20",
+            "SELECT id, user_id, channel_id, content, run_at, repeat_min, errors, kind, label, tz, guild_id FROM agent_jobs WHERE run_at <= ?1 ORDER BY run_at LIMIT 20",
             [now],
             |r| {
                 Ok(Due {
@@ -246,6 +251,7 @@ async fn run_due(app: &Arc<App>) {
                     kind: r.get(7)?,
                     label: r.get(8)?,
                     tz: r.get(9)?,
+                    guild_id: r.get::<Option<String>>(10)?.filter(|g| !g.is_empty()),
                 })
             },
         )
@@ -337,8 +343,11 @@ fn notify(app: &App, user_id: &str, job_id: &str, body: &str) {
 async fn run_one(app: &Arc<App>, job: &Due) -> Result<Option<String>, String> {
     let sql = format!("SELECT {USER_COLS} FROM users u WHERE u.id = ?1");
     let user = app.db.query_one(&sql, [job.user_id.as_str()], user_from_row).await.map_err(|e| e.to_string())?.ok_or("a conta não existe mais")?;
-    if !crate::agent::has_access_for(app, &user).await {
-        return Err("o assistente não está mais liberado para você".into());
+    // pela própria pessoa: o assistente dela liberado; pelo servidor: o assistente do servidor ainda vale para ela
+    match &job.guild_id {
+        Some(g) => crate::agent::server_job_allowed(app, &user, g).await?,
+        None if !crate::agent::has_access_for(app, &user).await => return Err("o assistente não está mais liberado para você".into()),
+        None => {}
     }
     let content = app.db.cipher.reveal(&job.content);
     match job.kind.as_str() {
@@ -347,7 +356,7 @@ async fn run_one(app: &Arc<App>, job: &Due) -> Result<Option<String>, String> {
             let tool = v["tool"].as_str().ok_or("a ação guardada está estragada")?;
             crate::agent::run_scheduled_action(app, &user, tool, &v["input"]).await.map(Some)
         }
-        "task" => crate::agent::run_scheduled_task(app, &user, &content, job.tz).await.map(Some),
+        "task" => crate::agent::run_scheduled_task(app, &user, &content, job.tz, job.guild_id.as_deref()).await.map(Some),
         _ => {
             let res = app.hub.act_as(app, &user, "message:send", json!({ "channelId": job.channel_id, "content": content })).await;
             match res.get("error").and_then(Value::as_str) {

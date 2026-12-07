@@ -109,6 +109,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/agent/keys/{id}", axum::routing::delete(my_delete_key))
         .route("/api/agent/keys/{id}/reveal", get(my_reveal_key))
         .route("/api/agent/models", get(my_models))
+        .route("/api/agent/choices", get(my_choices))
         .route("/api/agent/models/probe", post(my_probe))
         .route("/api/admin/agent", get(config).put(save_config))
         .route("/api/admin/agent/keys", post(admin_add_key))
@@ -138,6 +139,10 @@ fn bad(msg: impl Into<String>) -> ApiError {
 
 /// A chave da variável `ANTHROPIC_API_KEY` aparece no chaveiro do app com este id (não dá para apagar).
 const ENV_KEY_ID: &str = "env";
+/// O LLM do servidor de modelos (veja `crate::local_llm`) aparece como mais uma chave, sem chave, com este id: no
+/// chaveiro do app (o dono pode deixá-lo como padrão) e nas escolhas de cada pessoa (a conversa e as chamadas de voz).
+/// Só existe enquanto ele responde; fora do ar, vale a chave seguinte (a do app).
+pub const LOCAL_KEY_ID: &str = "local";
 const SETTING_ACTIVE: &str = "agent_active_key";
 const SETTING_MODEL: &str = "agent_model";
 /// Quem usa o assistente: `all` (todo mundo, o padrão) ou `list` (só quem está em `agent_app_users`, e o
@@ -234,12 +239,43 @@ struct StoredKey {
     base: String,
     /// O modelo escolhido para esta chave (vazio nas da Anthropic de antes: vale o do painel).
     model: String,
+    /// Só no servidor de modelos: por onde chegar a ele e quantos tokens cabem num pedido.
+    route: Option<(crate::local_llm::Route, u32)>,
 }
 
 impl StoredKey {
-    fn resolved(&self, model: String, own: bool) -> Resolved {
-        Resolved { key: self.key.clone(), model, own, provider: self.provider.clone(), base: llm::base_of(&self.provider, &self.base) }
+    fn resolved(&self, app: &App, model: String, own: bool) -> Resolved {
+        let local = self.route.clone().map(|(route, ctx)| llm::LocalVia { registry: app.media.clone(), route, ctx });
+        Resolved {
+            key: self.key.clone(),
+            model,
+            own,
+            provider: self.provider.clone(),
+            base: llm::base_of(&self.provider, &self.base),
+            local,
+            tuning: llm::Tuning::default(),
+        }
     }
+}
+
+/// Onde está o servidor de modelos, tirado do nome da chave ("Servidor de modelos (Laptop)" → "Laptop").
+fn local_place(label: &str) -> &str {
+    label.strip_prefix("Servidor de modelos (").and_then(|r| r.strip_suffix(')')).unwrap_or(label)
+}
+
+/// O servidor de modelos como mais uma chave do app, se ele responde agora.
+async fn local_stored(app: &App) -> Option<StoredKey> {
+    let l = crate::local_llm::available(app).await?;
+    Some(StoredKey {
+        id: LOCAL_KEY_ID.into(),
+        label: format!("Servidor de modelos ({})", l.place),
+        key: String::new(),
+        created_at: 0,
+        provider: llm::LOCAL.into(),
+        base: String::new(),
+        model: l.model,
+        route: Some((l.route, l.ctx)),
+    })
 }
 
 /// A chave da variável `ANTHROPIC_API_KEY`, como mais uma do chaveiro do app.
@@ -252,6 +288,7 @@ fn env_stored() -> Option<StoredKey> {
         provider: llm::ANTHROPIC.into(),
         base: String::new(),
         model: String::new(),
+        route: None,
     })
 }
 
@@ -289,7 +326,7 @@ async fn ring(app: &App, owner: Option<&str>) -> ApiResult<Vec<StoredKey>> {
     };
     Ok(rows
         .into_iter()
-        .map(|(id, label, sealed, created_at, provider, base, model)| StoredKey { id, label, key: app.db.cipher.reveal(&sealed), created_at, provider, base, model })
+        .map(|(id, label, sealed, created_at, provider, base, model)| StoredKey { id, label, key: app.db.cipher.reveal(&sealed), created_at, provider, base, model, route: None })
         // uma chave que não abre (a chave das mensagens do servidor mudou) não serve para nada
         .filter(|k| !k.key.is_empty() && k.key != crate::crypto::UNREADABLE)
         .collect())
@@ -318,6 +355,12 @@ async fn app_key(app: &App) -> ApiResult<Option<StoredKey>> {
     let env = env_stored();
     if active == ENV_KEY_ID && env.is_some() {
         return Ok(env);
+    }
+    if active == LOCAL_KEY_ID {
+        // o servidor de modelos fora do ar: vale a chave seguinte, para o assistente não parar
+        if let Some(l) = local_stored(app).await {
+            return Ok(Some(l));
+        }
     }
     if let Some(k) = keys.iter().find(|k| k.id == active) {
         return Ok(Some(k.clone()));
@@ -370,11 +413,70 @@ async fn auto_mode(app: &App, user_id: &str) -> bool {
         .is_some_and(|v| v != 0)
 }
 
+/// O que a pessoa escolheu para as chamadas de voz (vazio = o mesmo da conversa).
+async fn voice_pref(app: &App, user_id: &str) -> String {
+    app.db
+        .query_one("SELECT COALESCE(voice_key, '') FROM agent_prefs WHERE user_id = ?1", [user_id], |r| r.get::<String>(0))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
 /// Com uma chave própria escolhida, ela e o modelo que a pessoa escolheu (ou o do app); senão, a chave e o
 /// modelo do app (com a chave do app, o modelo é o do dono: é ele quem paga), se o dono liberou para ela.
 pub(crate) async fn resolve(app: &App, me: &User) -> ApiResult<Option<Resolved>> {
     let (key_id, model) = prefs(app, &me.id).await?;
-    if !key_id.is_empty() {
+    let tuning = tuning_pref(app, &me.id).await.0;
+    Ok(resolve_choice(app, me, &key_id, model).await?.map(|r| Resolved { tuning, ..r }))
+}
+
+/// O raciocínio e o contexto que a pessoa escolheu: (conversa, voz).
+async fn tuning_pref(app: &App, user_id: &str) -> (llm::Tuning, llm::Tuning) {
+    let raw = app
+        .db
+        .query_one("SELECT COALESCE(tuning, '') FROM agent_prefs WHERE user_id = ?1", [user_id], |r| r.get::<String>(0))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    let of = |t: &Value| llm::Tuning {
+        thinking: llm::Thinking::parse(t["thinking"].as_str().unwrap_or_default()).unwrap_or_default(),
+        context: t["context"].as_u64().map(|c| c as u32).filter(|c| llm::CONTEXT_CHOICES.contains(c)).unwrap_or(0),
+    };
+    (of(&v["chat"]), of(&v["voice"]))
+}
+
+fn tuning_view(t: llm::Tuning) -> Value {
+    json!({ "thinking": t.thinking.as_str(), "context": t.context })
+}
+
+/// O que o assistente usa nas chamadas de voz (o pedido falado na janela e o assistente do servidor nos canais de
+/// voz): o escolhido para a voz, senão o mesmo da conversa.
+pub(crate) async fn resolve_voice(app: &App, me: &User) -> ApiResult<Option<Resolved>> {
+    let (key_id, model) = prefs(app, &me.id).await?;
+    let voice = voice_pref(app, &me.id).await;
+    let tuning = tuning_pref(app, &me.id).await.1;
+    let r = match voice.as_str() {
+        "" => resolve_choice(app, me, &key_id, model).await,
+        "app" => resolve_choice(app, me, "", String::new()).await,
+        v => resolve_choice(app, me, v, if v == key_id { model } else { String::new() }).await,
+    }?;
+    Ok(r.map(|r| Resolved { tuning, ..r }))
+}
+
+/// Uma escolha: vazio = a chave do app; `local` = o servidor de modelos (fora do ar, a do app); senão, o id de uma
+/// chave própria (`model`: o modelo guardado à parte, nas chaves da Anthropic de antes).
+async fn resolve_choice(app: &App, me: &User, key_id: &str, model: String) -> ApiResult<Option<Resolved>> {
+    if key_id == LOCAL_KEY_ID {
+        // o servidor de modelos é do dono do app, como a chave do app: vale para quem pode usar a chave do app
+        if app_allowed(app, me).await? {
+            if let Some(l) = local_stored(app).await {
+                return Ok(Some(l.resolved(app, l.model.clone(), false)));
+            }
+        }
+    } else if !key_id.is_empty() {
         if let Some(k) = ring(app, Some(&me.id)).await?.into_iter().find(|k| k.id == key_id) {
             // o modelo da chave; nas da Anthropic de antes, o escolhido aqui, senão o do app (se for da Anthropic)
             let model = if !k.model.is_empty() {
@@ -387,7 +489,7 @@ pub(crate) async fn resolve(app: &App, me: &User) -> ApiResult<Option<Resolved>>
                     _ => anthropic_model(app).await,
                 }
             };
-            return Ok(Some(k.resolved(model, true)));
+            return Ok(Some(k.resolved(app, model, true)));
         }
     }
     if !app_allowed(app, me).await? {
@@ -395,7 +497,12 @@ pub(crate) async fn resolve(app: &App, me: &User) -> ApiResult<Option<Resolved>>
     }
     let Some(k) = app_key(app).await? else { return Ok(None) };
     let model = if k.model.is_empty() { anthropic_model(app).await } else { k.model.clone() };
-    Ok(Some(k.resolved(model, false)))
+    Ok(Some(k.resolved(app, model, false)))
+}
+
+/// Uma linha para mostrar o que vai ser usado: "DeepSeek · deepseek-flash".
+fn using_label(r: &Resolved) -> String {
+    format!("{} · {}", llm::name_of(&r.provider), r.model)
 }
 
 fn suggested() -> Value {
@@ -449,6 +556,15 @@ async fn config_view(app: &App, me: &User) -> ApiResult<Value> {
     for k in ring(app, None).await? {
         keys.push(key_view(&k, k.id == active));
     }
+    // o servidor de modelos, quando responde (sem chave para ver, copiar ou apagar)
+    let chosen = app.db.get_setting(SETTING_ACTIVE).await?.unwrap_or_default();
+    let local = local_stored(app).await;
+    if let Some(l) = &local {
+        let mut v = key_view(l, active == LOCAL_KEY_ID);
+        v["local"] = json!(true);
+        v["hint"] = json!("");
+        keys.push(v);
+    }
     let sql = format!("SELECT {USER_COLS}, a.added_at FROM agent_app_users a JOIN users u ON u.id = a.user_id ORDER BY a.added_at");
     let base = crate::models::USER_COLS_LEN;
     let people = app.db.query_all(&sql, (), |r| Ok(json!({ "user": user_from_row(r)?, "addedAt": r.get::<i64>(base)? }))).await?;
@@ -468,6 +584,8 @@ async fn config_view(app: &App, me: &User) -> ApiResult<Value> {
         "models": if provider == llm::ANTHROPIC { suggested() } else { json!([]) },
         "canEdit": is_owner(me),
         "search": search_view(app, me).await,
+        // o dono deixou o servidor de modelos como padrão, mas ele não responde agora (vale a chave seguinte)
+        "localOffline": chosen == LOCAL_KEY_ID && local.is_none(),
     }))
 }
 
@@ -533,7 +651,9 @@ async fn save_config(State(app): AppState, AuthUser(me, _): AuthUser, Json(body)
         crate::modules::apply(&app, m).await?;
     }
     if let Some(id) = body.active {
-        let exists = id == ENV_KEY_ID && env_key().is_some() || ring(&app, None).await?.iter().any(|k| k.id == id);
+        let exists = id == ENV_KEY_ID && env_key().is_some()
+            || id == LOCAL_KEY_ID && local_stored(&app).await.is_some()
+            || ring(&app, None).await?.iter().any(|k| k.id == id);
         if !exists {
             return Err(bad("Essa chave não existe mais"));
         }
@@ -566,6 +686,8 @@ async fn save_config(State(app): AppState, AuthUser(me, _): AuthUser, Json(body)
         let m = clean_model(&m)?;
         // o modelo é da chave em uso; na da variável (e sem chave), o do painel
         match app_key(&app).await? {
+            // o servidor de modelos serve um modelo só (o que ele carregou)
+            Some(k) if k.id == LOCAL_KEY_ID => return Err(bad("O servidor de modelos usa o modelo que ele carregou")),
             Some(k) if k.id != ENV_KEY_ID => {
                 if m.is_empty() && k.provider != llm::ANTHROPIC {
                     return Err(bad("Escolha um modelo"));
@@ -922,6 +1044,9 @@ async fn admin_reveal_key(State(app): AppState, AuthUser(me, _): AuthUser, Path(
 /// Os modelos que uma chave alcança, na lista do provedor dela (sem chave, as sugestões da Anthropic).
 async fn list_models(key: Option<&StoredKey>) -> Value {
     let Some(k) = key else { return json!({ "models": suggested(), "provider": llm::ANTHROPIC }) };
+    if k.provider == llm::LOCAL {
+        return json!({ "models": [{ "id": k.model, "name": k.model }], "provider": k.provider });
+    }
     let anthropic = k.provider == llm::ANTHROPIC;
     let (models, error) = match llm::models(&k.provider, &llm::base_of(&k.provider, &k.base), &k.key).await {
         Ok(list) if !list.is_empty() => (Value::Array(list), None),
@@ -970,9 +1095,12 @@ async fn admin_models(State(app): AppState, AuthUser(me, _): AuthUser) -> ApiRes
 async fn my_view(app: &App, me: &User) -> ApiResult<Value> {
     let (key_id, model) = prefs(app, &me.id).await?;
     let keys = ring(app, Some(&me.id)).await?;
-    let active = if keys.iter().any(|k| k.id == key_id) { key_id } else { String::new() };
+    // o servidor de modelos, para quem pode usar o do app
+    let local = if app_allowed(app, me).await? { local_stored(app).await } else { None };
+    let active = if keys.iter().any(|k| k.id == key_id) || (key_id == LOCAL_KEY_ID && local.is_some()) { key_id } else { String::new() };
     Ok(json!({
         "keys": keys.iter().map(|k| key_view(k, k.id == active)).collect::<Vec<_>>(),
+        "localKey": local.as_ref().map(|l| json!({ "id": LOCAL_KEY_ID, "label": l.label, "model": l.model })),
         "active": active,
         "model": model,
         "appModel": app_model(app).await,
@@ -998,32 +1126,91 @@ struct MyBody {
     active: Option<String>,
     /// Modelo com a chave própria; vazio = o do app.
     model: Option<String>,
+    /// A chave própria cujo modelo muda (sem isto, a da conversa).
+    #[serde(rename = "modelKey")]
+    model_key: Option<String>,
+    /// O que usar nas chamadas de voz: vazio (o mesmo da conversa), `app`, `local` ou o id de uma chave própria.
+    #[serde(rename = "voiceKey")]
+    voice_key: Option<String>,
+    /// O raciocínio e o contexto de um uso: `{target: "chat"|"voice", thinking?: "auto"|"on"|"off", context?: tokens}`.
+    tuning: Option<TuningBody>,
     /// Modo automático: fazer as ações sem pedir confirmação.
     auto: Option<bool>,
     /// Deixar outros programas do computador usarem o assistente pelo MCP do app do Windows.
     mcp: Option<bool>,
 }
 
+#[derive(Deserialize)]
+struct TuningBody {
+    target: String,
+    thinking: Option<String>,
+    context: Option<u32>,
+}
+
 async fn save_my_settings(State(app): AppState, AuthUser(me, _): AuthUser, Json(body): Json<MyBody>) -> ApiResult<Json<Value>> {
     require_access(&app, &me).await?;
     let (mut key_id, mut model) = prefs(&app, &me.id).await?;
     if let Some(id) = body.active {
-        if !id.is_empty() && !ring(&app, Some(&me.id)).await?.iter().any(|k| k.id == id) {
+        if id == LOCAL_KEY_ID {
+            check_local(&app, &me).await?;
+        } else if !id.is_empty() && !ring(&app, Some(&me.id)).await?.iter().any(|k| k.id == id) {
             return Err(bad("Essa chave não existe mais"));
         }
         key_id = id;
     }
+    if let Some(v) = body.voice_key {
+        if v == LOCAL_KEY_ID {
+            check_local(&app, &me).await?;
+        } else if !v.is_empty() && v != "app" && !ring(&app, Some(&me.id)).await?.iter().any(|k| k.id == v) {
+            return Err(bad("Essa chave não existe mais"));
+        }
+        app.db
+            .execute(
+                "INSERT INTO agent_prefs (user_id, voice_key) VALUES (?1, ?2) ON CONFLICT(user_id) DO UPDATE SET voice_key = excluded.voice_key",
+                [me.id.as_str(), v.as_str()],
+            )
+            .await?;
+    }
+    if let Some(t) = &body.tuning {
+        let (mut chat, mut voice) = tuning_pref(&app, &me.id).await;
+        let cur = match t.target.as_str() {
+            "chat" => &mut chat,
+            "voice" => &mut voice,
+            _ => return Err(bad("Escolha a conversa ou a voz")),
+        };
+        if let Some(th) = &t.thinking {
+            cur.thinking = llm::Thinking::parse(th).ok_or_else(|| bad("Escolha automático, ligado ou desligado"))?;
+        }
+        if let Some(c) = t.context {
+            if !llm::CONTEXT_CHOICES.contains(&c) {
+                return Err(bad("Escolha um dos tamanhos de contexto da lista"));
+            }
+            cur.context = c;
+        }
+        let saved = json!({ "chat": tuning_view(chat), "voice": tuning_view(voice) }).to_string();
+        app.db
+            .execute(
+                "INSERT INTO agent_prefs (user_id, tuning) VALUES (?1, ?2) ON CONFLICT(user_id) DO UPDATE SET tuning = excluded.tuning",
+                [me.id.as_str(), saved.as_str()],
+            )
+            .await?;
+    }
     if let Some(m) = body.model {
         let m = clean_model(&m)?;
+        let target = body.model_key.clone().unwrap_or_else(|| key_id.clone());
         // com uma chave própria, o modelo fica nela (o de antes, guardado à parte, sai)
-        if let Some(k) = ring(&app, Some(&me.id)).await?.into_iter().find(|k| k.id == key_id) {
+        if let Some(k) = ring(&app, Some(&me.id)).await?.into_iter().find(|k| k.id == target) {
             if m.is_empty() && k.provider != llm::ANTHROPIC {
                 return Err(bad("Escolha um modelo"));
             }
             app.db
                 .execute("UPDATE agent_keys SET model = ?1 WHERE id = ?2 AND user_id = ?3", [m.as_str(), k.id.as_str(), me.id.as_str()])
                 .await?;
-            model = String::new();
+            if target == key_id {
+                model = String::new();
+            }
+        } else if body.model_key.is_some() {
+            return Err(bad("Essa chave não existe mais"));
         } else {
             model = m;
         }
@@ -1085,10 +1272,92 @@ async fn my_reveal_key(State(app): AppState, AuthUser(me, _): AuthUser, Path(id)
     Ok(Json(json!({ "key": key })))
 }
 
-/// Os modelos da chave que a pessoa está usando (a própria, se escolheu; senão, a do app).
-async fn my_models(State(app): AppState, AuthUser(me, _): AuthUser) -> ApiResult<Json<Value>> {
+/// O servidor de modelos pode ser escolhido por esta pessoa (responde, e ela pode usar a chave do app).
+async fn check_local(app: &App, me: &User) -> ApiResult<()> {
+    if !app_allowed(app, me).await? {
+        return Err(bad("O servidor de modelos é do app, e o administrador não liberou o assistente do app para você"));
+    }
+    if local_stored(app).await.is_none() {
+        return Err(bad("O servidor de modelos não está respondendo agora"));
+    }
+    Ok(())
+}
+
+/// O botão do modelo na janela do assistente: o que dá para escolher para a conversa e para as chamadas de voz, e o
+/// que está valendo em cada uma.
+async fn my_choices(State(app): AppState, AuthUser(me, _): AuthUser) -> ApiResult<Json<Value>> {
     require_access(&app, &me).await?;
     let (key_id, _) = prefs(&app, &me.id).await?;
+    let voice = voice_pref(&app, &me.id).await;
+    let allowed = app_allowed(&app, &me).await?;
+    let app_k = app_key(&app).await?;
+    let local = if allowed { local_stored(&app).await } else { None };
+    let keys = ring(&app, Some(&me.id)).await?;
+    let mut options = vec![json!({
+        "id": "",
+        "kind": "app",
+        "label": "Padrão do app",
+        "sub": match (&app_k, allowed) {
+            (Some(k), true) => format!("{} · {}", llm::name_of(&k.provider), if k.model.is_empty() { anthropic_model(&app).await } else { k.model.clone() }),
+            (Some(_), false) => "o administrador não liberou para você".into(),
+            (None, _) => "o administrador ainda não pôs uma chave".into(),
+        },
+        "available": app_k.is_some() && allowed,
+    })];
+    if let Some(l) = &local {
+        options.push(json!({ "id": LOCAL_KEY_ID, "kind": "local", "label": "Servidor de modelos", "sub": format!("{} · {}", l.model, local_place(&l.label)), "available": true }));
+    } else if key_id == LOCAL_KEY_ID || voice == LOCAL_KEY_ID {
+        options.push(json!({ "id": LOCAL_KEY_ID, "kind": "local", "label": "Servidor de modelos", "sub": "fora do ar agora: vale o padrão do app", "available": false }));
+    }
+    for k in &keys {
+        options.push(json!({
+            "id": k.id,
+            "kind": "own",
+            "label": k.label,
+            "sub": format!("{} · {}", llm::name_of(&k.provider), if k.model.is_empty() { "modelo do app".to_string() } else { k.model.clone() }),
+            "provider": k.provider,
+            "model": k.model,
+            "available": true,
+        }));
+    }
+    let chat = resolve(&app, &me).await?;
+    let spoken = resolve_voice(&app, &me).await?;
+    // o que dá para ajustar no que está valendo: ligar e desligar o raciocínio, e o contexto que o servidor de
+    // modelos aguenta (o escolhido não passa dele)
+    let caps = |r: &Option<Resolved>| {
+        json!({
+            "thinking": r.as_ref().is_some_and(|r| llm::thinking_switch(&r.provider)),
+            "serverCtx": r.as_ref().and_then(|r| r.local.as_ref()).map(|l| l.ctx).filter(|c| *c > 0),
+        })
+    };
+    let (tc, tv) = tuning_pref(&app, &me.id).await;
+    Ok(Json(json!({
+        "tuning": { "chat": tuning_view(tc), "voice": tuning_view(tv) },
+        "chatCaps": caps(&chat),
+        "voiceCaps": caps(&spoken),
+        "contexts": llm::CONTEXT_CHOICES,
+        "chat": if key_id == LOCAL_KEY_ID || keys.iter().any(|k| k.id == key_id) { key_id } else { String::new() },
+        "voice": if voice.is_empty() || voice == "app" || voice == LOCAL_KEY_ID || keys.iter().any(|k| k.id == voice) { voice } else { String::new() },
+        "options": options,
+        "chatUsing": chat.as_ref().map(using_label),
+        "voiceUsing": spoken.as_ref().map(using_label),
+    })))
+}
+
+/// Os modelos de uma chave própria (`?key=`), ou da chave que a pessoa está usando (a própria, se escolheu; senão, a
+/// do app).
+async fn my_models(State(app): AppState, AuthUser(me, _): AuthUser, Query(q): Query<HashMap<String, String>>) -> ApiResult<Json<Value>> {
+    require_access(&app, &me).await?;
+    if let Some(id) = q.get("key").filter(|k| !k.is_empty()) {
+        let k = ring(&app, Some(&me.id)).await?.into_iter().find(|k| &k.id == id).ok_or_else(|| bad("Essa chave não existe mais"))?;
+        return Ok(Json(list_models(Some(&k)).await));
+    }
+    let (key_id, _) = prefs(&app, &me.id).await?;
+    if key_id == LOCAL_KEY_ID && app_allowed(&app, &me).await? {
+        if let Some(l) = local_stored(&app).await {
+            return Ok(Json(list_models(Some(&l)).await));
+        }
+    }
     let own = ring(&app, Some(&me.id)).await?.into_iter().find(|k| k.id == key_id);
     let key = match own {
         Some(k) => Some(k),
@@ -1283,6 +1552,8 @@ async fn visible(app: &App, user: &User) -> ApiResult<Value> {
         "appBlocked": using.is_none() && app_key(app).await?.is_some() && !app_allowed(app, user).await?,
         "model": using.as_ref().map(|r| r.model.clone()),
         "ownKey": using.as_ref().is_some_and(|r| r.own),
+        "local": using.as_ref().is_some_and(|r| r.local.is_some()),
+        "using": using.as_ref().map(using_label),
         "items": items,
         "pending": pending,
         "busy": busy,
@@ -1502,7 +1773,7 @@ pub async fn ask_by_voice(app: &Arc<App>, me: &User, token: &str, text: &str, at
     if text.is_empty() {
         return Err("Não entendi o pedido.".into());
     }
-    let using = resolve(app, me).await.map_err(|e| e.1)?.ok_or("O assistente ainda não foi configurado.")?;
+    let using = resolve_voice(app, me).await.map_err(|e| e.1)?.ok_or("O assistente ainda não foi configurado.")?;
     let guard = take_busy(&me.id).map_err(|e| e.1)?;
     let turns = load_turns(app, &me.id).await.map_err(|e| e.1)?;
     if turns.len() as i64 >= MAX_TURNS {
@@ -1587,14 +1858,14 @@ pub async fn server_owner(app: &App, guild_id: &str) -> Option<User> {
 
 /// De quem é o assistente do servidor agora: o do dono, se ele tem o assistente liberado e com chave; senão, o do
 /// administrador que ligou o assistente do servidor (se ele continua administrador e tem o assistente). Devolve quem
-/// empresta e a chave dele.
-pub async fn server_ready(app: &App, guild_id: &str) -> Result<(User, Resolved), String> {
+/// empresta e a chave dele. `voice`: num canal de voz (vale o que ele escolheu para as chamadas de voz).
+pub async fn server_ready(app: &App, guild_id: &str, voice: bool) -> Result<(User, Resolved), String> {
     let owner = server_owner(app, guild_id).await.ok_or("servidor não encontrado")?;
     let ready = |u: User| async move {
         if u.guest || !has_access_for(app, &u).await {
             return None;
         }
-        let using = resolve(app, &u).await.ok().flatten()?;
+        let using = if voice { resolve_voice(app, &u).await } else { resolve(app, &u).await }.ok().flatten()?;
         Some((u, using))
     };
     if let Some(r) = ready(owner).await {
@@ -1611,6 +1882,25 @@ pub async fn server_ready(app: &App, guild_id: &str) -> Result<(User, Resolved),
         }
     }
     Err("nem o dono do servidor nem o administrador que ligou o assistente têm o assistente configurado".into())
+}
+
+/// Uma tarefa agendada pelo assistente do servidor ainda pode rodar: o assistente do servidor ligado, a pessoa ainda
+/// no servidor e fora da lista de bloqueio dele, e o assistente do dono (ou de quem o ligou) pronto.
+pub async fn server_job_allowed(app: &App, user: &User, guild_id: &str) -> Result<(), String> {
+    if !enabled(app).await {
+        return Err("o assistente está desligado neste app".into());
+    }
+    let g = crate::voice_agent::guild_settings(app, guild_id).await;
+    if !g.enabled {
+        return Err("o assistente do servidor foi desligado".into());
+    }
+    if g.blocks(&user.id) {
+        return Err("o assistente do servidor foi bloqueado para você".into());
+    }
+    if crate::api::member_perms(app, guild_id, &user.id).await.ok().flatten().is_none() {
+        return Err("você não está mais no servidor".into());
+    }
+    server_ready(app, guild_id, false).await.map(|_| ())
 }
 
 /// Um pedido ao assistente do servidor: usa o assistente do dono (a chave, o modelo e o gasto são dele), mas age com
@@ -1656,7 +1946,7 @@ pub async fn ask_as_server(app: &Arc<App>, requester: &User, ask: &ServerAsk) ->
 pub const SERVER_FILTERED: &str = "Não respondo a pedidos com esse tipo de linguagem.";
 
 async fn ask_server_inner(app: &Arc<App>, requester: &User, ask: &ServerAsk, trace: Arc<Mutex<Vec<Value>>>) -> Result<String, String> {
-    let (owner, using) = server_ready(app, &ask.guild_id).await?;
+    let (owner, using) = server_ready(app, &ask.guild_id, ask.voice).await?;
     // um pedido por vez em cada canal: o seguinte espera a vez (até 2 min)
     let mut waited = 0;
     let _busy = loop {
@@ -1695,7 +1985,10 @@ async fn server_loop(
 ) -> Result<String, String> {
     let mut ctx = Ctx::load(app, me).await;
     ctx.auto = true;
-    let mut tools: Vec<Value> = tool_defs(&ctx).into_iter().filter(|t| !NOT_SCHEDULABLE.contains(&t.name)).map(|t| t.wire()).collect();
+    ctx.server_guild = Some(ask.guild_id.clone());
+    // o fuso de quem pediu, para os agendamentos ("amanhã às 9h") saírem na hora dela
+    note_tz(&me.id, if ask.at.local_time.is_empty() { -180 } else { ask.at.tz_offset });
+    let mut tools: Vec<Value> = tool_defs(&ctx).into_iter().map(|t| t.wire()).collect();
     let mut web = web_search_tool(using);
     let mut own_web = None;
     match &web {
@@ -1818,11 +2111,7 @@ async fn server_loop(
         let mut results = Vec::new();
         for b in blocks(&content).filter(|b| b["type"] == "tool_use") {
             let name = b["name"].as_str().unwrap_or_default();
-            let r = if NOT_SCHEDULABLE.contains(&name) {
-                Err("Agendamentos não rodam pelo assistente do servidor: a pessoa precisa usar o próprio assistente.".to_string())
-            } else {
-                run_tool(app, me, token, &ctx, using.own, &mut own_web, name, &b["input"]).await
-            };
+            let r = run_tool(app, me, token, &ctx, using.own, &mut own_web, name, &b["input"]).await;
             trace.lock().unwrap().push(trace_tool(name, &b["input"], Some(&r)));
             results.push(tool_result(&b["id"], r));
         }
@@ -2372,6 +2661,8 @@ pub(crate) struct Ctx {
     repeat: &'static str,
     /// Modo automático da pessoa: as ações que pediriam confirmação rodam direto.
     pub(crate) auto: bool,
+    /// Pelo assistente do servidor: o servidor do pedido (os agendamentos ficam ligados a ele).
+    pub(crate) server_guild: Option<String>,
 }
 
 impl Ctx {
@@ -2382,6 +2673,7 @@ impl Ctx {
             modules: app.hub.modules(),
             repeat: repeat_policy(app).await,
             auto: auto_mode(app, &me.id).await,
+            server_guild: None,
         }
     }
 
@@ -3328,7 +3620,16 @@ pub(crate) async fn execute(app: &Arc<App>, me: &User, token: &str, ctx: &Ctx, n
             crate::agent_jobs::create(
                 app,
                 me,
-                crate::agent_jobs::NewJob { kind: "message", channel_id: &channel, content: &content, run_at, repeat_min: repeat, label: &label, tz },
+                crate::agent_jobs::NewJob {
+                    kind: "message",
+                    channel_id: &channel,
+                    content: &content,
+                    run_at,
+                    repeat_min: repeat,
+                    label: &label,
+                    tz,
+                    guild_id: ctx.server_guild.as_deref(),
+                },
             )
             .await
         }
@@ -3346,8 +3647,21 @@ pub(crate) async fn execute(app: &Arc<App>, me: &User, token: &str, ctx: &Ctx, n
             let repeat = repeat_of(ctx, input)?;
             let label = Box::pin(describe(app, &tool, &args)).await;
             let content = json!({ "tool": tool, "input": args }).to_string();
-            crate::agent_jobs::create(app, me, crate::agent_jobs::NewJob { kind: "action", channel_id: "", content: &content, run_at, repeat_min: repeat, label: &label, tz })
-                .await
+            crate::agent_jobs::create(
+                app,
+                me,
+                crate::agent_jobs::NewJob {
+                    kind: "action",
+                    channel_id: "",
+                    content: &content,
+                    run_at,
+                    repeat_min: repeat,
+                    label: &label,
+                    tz,
+                    guild_id: ctx.server_guild.as_deref(),
+                },
+            )
+            .await
         }
         "schedule_task" => {
             let instruction = need(input, "instruction")?;
@@ -3358,7 +3672,16 @@ pub(crate) async fn execute(app: &Arc<App>, me: &User, token: &str, ctx: &Ctx, n
             crate::agent_jobs::create(
                 app,
                 me,
-                crate::agent_jobs::NewJob { kind: "task", channel_id: "", content: &instruction, run_at, repeat_min: repeat, label: &label, tz },
+                crate::agent_jobs::NewJob {
+                    kind: "task",
+                    channel_id: "",
+                    content: &instruction,
+                    run_at,
+                    repeat_min: repeat,
+                    label: &label,
+                    tz,
+                    guild_id: ctx.server_guild.as_deref(),
+                },
             )
             .await
         }
@@ -3854,9 +4177,18 @@ pub async fn run_scheduled_action(app: &Arc<App>, user: &User, tool: &str, input
 /// Tarefa agendada do assistente (`schedule_task`): ele faz sozinho o que a instrução pede, numa conversa à parte,
 /// e devolve o resumo. O pedido e o resumo também entram na conversa da pessoa com o assistente (se ela não está
 /// no meio de outra coisa com ele), para ela ver e poder perguntar depois.
-pub async fn run_scheduled_task(app: &Arc<App>, user: &User, instruction: &str, tz: i64) -> Result<String, String> {
-    let using = resolve(app, user).await.map_err(|e| e.1)?.ok_or("o assistente não tem uma chave da API para você")?;
-    let summary = with_session(app, user, |token| async move { task_loop(app, user, &token, &using, instruction, tz).await }).await?;
+/// `guild`: agendada pelo assistente do servidor; roda pelo assistente dele (a chave e o gasto do dono), com as
+/// permissões de quem pediu, como no pedido.
+pub async fn run_scheduled_task(app: &Arc<App>, user: &User, instruction: &str, tz: i64, guild: Option<&str>) -> Result<String, String> {
+    let (payer, using) = match guild {
+        Some(g) => {
+            let (owner, using) = server_ready(app, g, false).await?;
+            (owner.id, using)
+        }
+        None => (user.id.clone(), resolve(app, user).await.map_err(|e| e.1)?.ok_or("o assistente não tem uma chave da API para você")?),
+    };
+    let payer = payer.as_str();
+    let summary = with_session(app, user, |token| async move { task_loop(app, user, &token, &using, instruction, tz, payer).await }).await?;
     let summary = if summary.trim().is_empty() { "A tarefa terminou sem nada a relatar.".to_string() } else { summary };
     // na conversa: espera a vez (outra tarefa ou um pedido dela em andamento, até 1 min) e só entra se não há ações
     // esperando confirmação
@@ -3883,7 +4215,7 @@ pub async fn run_scheduled_task(app: &Arc<App>, user: &User, instruction: &str, 
     Ok(summary)
 }
 
-async fn task_loop(app: &Arc<App>, user: &User, token: &str, using: &Resolved, instruction: &str, tz: i64) -> Result<String, String> {
+async fn task_loop(app: &Arc<App>, user: &User, token: &str, using: &Resolved, instruction: &str, tz: i64, payer: &str) -> Result<String, String> {
     let ctx = Ctx::load(app, user).await;
     let mut tools: Vec<Value> =
         tool_defs(&ctx).into_iter().filter(|t| !NOT_SCHEDULABLE.contains(&t.name) && !NOT_IN_TASKS.contains(&t.name)).map(|t| t.wire()).collect();
@@ -3931,7 +4263,7 @@ async fn task_loop(app: &Arc<App>, user: &User, token: &str, using: &Resolved, i
             }
             Err(f) => return Err(f.message),
         };
-        record_usage(app, &user.id, using.own, &res).await;
+        record_usage(app, payer, using.own, &res).await;
         let stop = res["stop_reason"].as_str().unwrap_or_default().to_string();
         let content = res.get("content").cloned().unwrap_or_else(|| json!([]));
         if stop == "refusal" {
@@ -4230,6 +4562,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lugar_do_servidor_de_modelos() {
+        assert_eq!(local_place("Servidor de modelos (Teste voz (laptop))"), "Teste voz (laptop)");
+        assert_eq!(local_place("Servidor de modelos (este servidor)"), "este servidor");
+        assert_eq!(local_place("outro"), "outro");
+    }
+
+    #[test]
     fn uso_da_api_e_dia() {
         let res = json!({ "usage": { "input_tokens": 120, "output_tokens": 30, "cache_read_input_tokens": 1000,
             "cache_creation_input_tokens": 50, "server_tool_use": { "web_search_requests": 2 } } });
@@ -4241,10 +4580,15 @@ mod tests {
 
     #[test]
     fn agendar_qualquer_tarefa_e_repetir_so_admin() {
-        let comum = Ctx { app_admin: false, owner: false, modules: crate::modules::Modules::default(), repeat: "admins", auto: false };
-        let admin = Ctx { app_admin: true, owner: false, modules: crate::modules::Modules::default(), repeat: "admins", auto: false };
+        let comum = Ctx { app_admin: false, owner: false, modules: crate::modules::Modules::default(), repeat: "admins", auto: false, server_guild: None };
+        let admin = Ctx { app_admin: true, owner: false, modules: crate::modules::Modules::default(), repeat: "admins", auto: false, server_guild: None };
         // tudo pede confirmação
         assert!(needs_confirm("schedule_action") && needs_confirm("schedule_task") && needs_confirm("schedule_message"));
+        // o assistente do servidor (voz e @assistente) também agenda: as ferramentas estão na lista dele
+        let pelo_servidor = Ctx { server_guild: Some("g1".into()), ..Ctx { app_admin: false, owner: false, modules: crate::modules::Modules::default(), repeat: "admins", auto: true, server_guild: None } };
+        for name in NOT_SCHEDULABLE {
+            assert!(tool_defs(&pelo_servidor).iter().any(|t| t.name == name), "{name}");
+        }
         assert!(needs_confirm("send_nudge"));
         // repetir: só administradores do app; agendar uma vez vale para todos
         let rep = json!({ "repeat_minutes": 1440 });
@@ -4290,9 +4634,9 @@ mod tests {
     #[test]
     fn ferramentas_seguem_o_acesso() {
         let names = |ctx: &Ctx| tool_defs(ctx).iter().map(|t| t.name).collect::<Vec<_>>();
-        let user = names(&Ctx { app_admin: false, owner: false, modules: crate::modules::Modules::default(), repeat: "admins", auto: false });
+        let user = names(&Ctx { app_admin: false, owner: false, modules: crate::modules::Modules::default(), repeat: "admins", auto: false, server_guild: None });
         assert!(user.contains(&"send_message") && user.contains(&"music_add") && !user.contains(&"app_stats"));
-        let admin = names(&Ctx { app_admin: true, owner: false, modules: crate::modules::Modules::default(), repeat: "admins", auto: false });
+        let admin = names(&Ctx { app_admin: true, owner: false, modules: crate::modules::Modules::default(), repeat: "admins", auto: false, server_guild: None });
         assert!(admin.contains(&"app_stats") && admin.contains(&"app_server_members"));
         // nomes únicos
         let set: HashSet<&str> = admin.iter().copied().collect();
@@ -4301,7 +4645,7 @@ mod tests {
 
     #[test]
     fn toda_acao_com_confirmacao_existe() {
-        let all = tool_defs(&Ctx { app_admin: true, owner: true, modules: crate::modules::Modules::default(), repeat: "admins", auto: false });
+        let all = tool_defs(&Ctx { app_admin: true, owner: true, modules: crate::modules::Modules::default(), repeat: "admins", auto: false, server_guild: None });
         for name in ["send_message", "send_notification", "update_server", "update_channel", "set_member_permissions", "delete_message", "delete_channel", "delete_server", "leave_server", "delete_file"] {
             assert!(all.iter().any(|t| t.name == name), "{name}");
         }
@@ -4310,7 +4654,7 @@ mod tests {
     #[test]
     fn ferramentas_de_voz_so_com_o_modulo() {
         let mut modules = crate::modules::Modules::none();
-        let names = |m| tool_defs(&Ctx { modules: m, app_admin: false, owner: false, repeat: "admins", auto: false }).iter().map(|t| t.name).collect::<Vec<_>>();
+        let names = |m| tool_defs(&Ctx { modules: m, app_admin: false, owner: false, repeat: "admins", auto: false, server_guild: None }).iter().map(|t| t.name).collect::<Vec<_>>();
         assert!(names(modules).contains(&"read_server_messages") && !names(modules).contains(&"call_quality") && !names(modules).contains(&"music_add"));
         modules.voice = true;
         modules.music = true;

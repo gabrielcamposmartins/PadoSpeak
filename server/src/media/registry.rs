@@ -414,6 +414,20 @@ impl Registry {
         list.first().map(|id| (*id).clone())
     }
 
+    /// Nó que chega ao LLM do servidor de modelos (veja `crate::local_llm`): anuncia `llm` e, no último batimento,
+    /// disse que o LLM da máquina dele responde e qual modelo ele serve. Devolve o id do nó, o modelo e o contexto de
+    /// um pedido (tokens; 0 = nó que não informa).
+    pub fn llm_node(&self) -> Option<(String, String, u32)> {
+        let s = self.inner.lock().unwrap();
+        let mut list: Vec<(&String, &Link)> = s
+            .links
+            .iter()
+            .filter(|(_, l)| l.last_beat.elapsed() <= DEAD_AFTER && l.caps.iter().any(|c| c == "llm") && l.load["llm"].as_bool() == Some(true))
+            .collect();
+        list.sort_by_key(|(id, _)| (s.priority.get(*id).copied().unwrap_or(0), (*id).clone()));
+        list.first().map(|(id, l)| ((*id).clone(), l.load["llmModel"].as_str().unwrap_or_default().to_string(), l.load["llmCtx"].as_u64().unwrap_or(0) as u32))
+    }
+
     /// O nome de um nó ligado (o do painel).
     pub fn node_name(&self, id: &str) -> Option<String> {
         self.inner.lock().unwrap().links.get(id).map(|l| l.name.clone())
@@ -596,6 +610,21 @@ mod tests {
         assert_eq!(reg.node_name("a").as_deref(), Some("A"));
         reg.beat("a", a, json!({ "voice": false }));
         assert_eq!(reg.voice_node(), None);
+    }
+
+    #[tokio::test]
+    async fn llm_so_no_no_que_diz_que_o_llm_responde() {
+        let reg = Registry::new(MediaSettings::default());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let a = reg.attach(&hello("a", &["voice", "llm"]), "A", "1.2.3.4", tx.clone());
+        let b = reg.attach(&hello("b", &["voice"]), "B", "5.6.7.8", tx.clone());
+        assert_eq!(reg.llm_node(), None, "anuncia, mas ainda não conferiu o LLM");
+        reg.beat("b", b, json!({ "llm": true, "llmModel": "x" }));
+        assert_eq!(reg.llm_node(), None, "nó sem \"llm\"");
+        reg.beat("a", a, json!({ "llm": true, "llmModel": "qwen3.5-4b-q4_k_m", "llmCtx": 8192 }));
+        assert_eq!(reg.llm_node(), Some(("a".to_string(), "qwen3.5-4b-q4_k_m".to_string(), 8192)));
+        reg.beat("a", a, json!({ "llm": false }));
+        assert_eq!(reg.llm_node(), None);
     }
 
     #[tokio::test]

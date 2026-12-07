@@ -11,7 +11,26 @@
  * não interrompe o pedido: ao abrir de novo, ele confere de tempos em tempos até o agente terminar.
  */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Sparkles, SendHorizontal, RotateCcw, Check, X, CircleCheck, CircleAlert, LoaderCircle, KeyRound, ShieldCheck, Eye, Globe, Settings, Zap } from 'lucide-react';
+import {
+  Sparkles,
+  SendHorizontal,
+  RotateCcw,
+  Check,
+  X,
+  CircleCheck,
+  CircleAlert,
+  LoaderCircle,
+  KeyRound,
+  ShieldCheck,
+  Eye,
+  Globe,
+  Settings,
+  Zap,
+  ChevronDown,
+  MessageSquare,
+  AudioLines,
+  Cpu,
+} from 'lucide-react';
 import { useStore } from '../store.js';
 import { storage } from '../lib/api.js';
 import { RichText } from './Emotes.jsx';
@@ -167,6 +186,7 @@ export default function AgentPopover({ page = false }) {
   // conversar por voz (o pedido falado aparece como o mandado, enquanto a resposta não vem)
   const voice = useAgentVoice({ onAsk: (t) => setDraft(t) });
   const [error, setError] = useState(null);
+  const [picking, setPicking] = useState(false); // o seletor do modelo (conversa e voz) aberto
   const status = useStore((s) => s.agentStatus);
   const isOwner = useStore((s) => Boolean(s.appAdmin?.owner));
   const scope = useStore(scopeLabel);
@@ -338,9 +358,19 @@ export default function AgentPopover({ page = false }) {
           <b>Assistente</b>
           <small>
             {data?.model ? (
-              <button type="button" className="agent-model-chip" onClick={openKeys} title="Chave e modelo do assistente">
+              <button
+                type="button"
+                className={`agent-model-chip${picking ? ' open' : ''}`}
+                data-model-chip
+                onClick={() => setPicking((v) => !v)}
+                aria-expanded={picking}
+                aria-haspopup="dialog"
+                title="Escolher o modelo da conversa e o das chamadas de voz"
+              >
+                {data.local && <Cpu size={11} aria-hidden="true" />}
                 {data.model}
-                {data.ownKey ? ' · sua chave' : ''}
+                {data.local ? ' · local' : data.ownKey ? ' · sua chave' : ''}
+                <ChevronDown size={11} aria-hidden="true" />
               </button>
             ) : (
               'Só com o acesso que você já tem'
@@ -373,6 +403,16 @@ export default function AgentPopover({ page = false }) {
           <button className="gloss round mini" onClick={close} title="Fechar (Esc)" aria-label="Fechar o assistente">
             <X size={15} />
           </button>
+        )}
+        {picking && (
+          <ModelPicker
+            onClose={() => setPicking(false)}
+            onChanged={() => load()}
+            onMore={() => {
+              setPicking(false);
+              openKeys();
+            }}
+          />
         )}
       </header>
       {scope && (
@@ -503,6 +543,184 @@ export default function AgentPopover({ page = false }) {
           <SendHorizontal size={17} />
         </button>
       </form>
+    </div>
+  );
+}
+
+/**
+ * O botão do modelo, no topo do balão: o que o assistente usa nesta conversa (a janela) e nas chamadas de voz (o pedido
+ * falado e o assistente do servidor nos canais de voz, quando é o seu). As escolhas são o padrão do app, o servidor de
+ * modelos (o LLM da máquina do nó de mídia, quando responde) e as suas chaves; numa chave sua, dá para trocar o modelo.
+ * Fica guardado no servidor (`/api/agent/choices` e `/api/agent/settings`).
+ */
+function ModelPicker({ onClose, onChanged, onMore }) {
+  const [info, setInfo] = useState(null);
+  const [models, setModels] = useState({}); // id da chave → lista de modelos
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const ref = useRef(null);
+  const api = () => useStore.getState().api();
+  const load = () =>
+    api()
+      .get('/api/agent/choices')
+      .then(setInfo)
+      .catch((e) => setErr(e.message));
+  useEffect(() => {
+    load();
+  }, []);
+  // Esc e um clique fora fecham só o seletor (o balão continua aberto)
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+    };
+    const onDown = (e) => {
+      if (ref.current?.contains(e.target) || e.target.closest?.('[data-model-chip]')) return;
+      onClose();
+    };
+    document.addEventListener('keydown', onKey, true);
+    document.addEventListener('pointerdown', onDown, true);
+    return () => {
+      document.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('pointerdown', onDown, true);
+    };
+  }, []);
+  const options = info?.options || [];
+  const own = (id) => options.find((o) => o.id === id && o.kind === 'own');
+  // os modelos de uma chave sua (para trocar ali mesmo)
+  const ownChosen = [...new Set([info?.chat, info?.voice].filter((id) => own(id)))];
+  useEffect(() => {
+    for (const id of ownChosen) {
+      if (models[id]) continue;
+      api()
+        .get(`/api/agent/models?key=${encodeURIComponent(id)}`)
+        .then((d) => setModels((m) => ({ ...m, [id]: d.models || [] })))
+        .catch(() => setModels((m) => ({ ...m, [id]: [] })));
+    }
+  }, [ownChosen.join()]);
+  const save = async (body) => {
+    setBusy(true);
+    setErr('');
+    try {
+      await api().put('/api/agent/settings', body);
+      await load();
+      onChanged();
+    } catch (e) {
+      setErr(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const label = (o) => `${o.label}${o.sub ? ` — ${o.sub}` : ''}`;
+  const kTokens = (n) => (n >= 1024 ? `${Math.round(n / 1024)} mil` : String(n));
+  // o raciocínio e o contexto de um uso (a conversa ou a voz)
+  const tuningRow = (target) => {
+    const t = info.tuning?.[target] || { thinking: 'auto', context: 0 };
+    const caps = info[`${target}Caps`] || {};
+    const server = caps.serverCtx;
+    return (
+      <div className="agent-pick-tuning">
+        <label>
+          <span>Raciocínio</span>
+          <select
+            value={caps.thinking ? t.thinking : 'auto'}
+            disabled={busy || !caps.thinking}
+            onChange={(e) => save({ tuning: { target, thinking: e.target.value } })}
+            title={caps.thinking ? 'Pensar antes de responder: mais certeiro, mais lento' : 'Neste provedor, quem decide é o modelo escolhido'}
+            aria-label={`Raciocínio ${target === 'chat' ? 'da conversa' : 'da voz'}`}
+          >
+            <option value="auto">{caps.thinking ? 'Automático' : 'Do modelo'}</option>
+            {caps.thinking && <option value="on">Ligado</option>}
+            {caps.thinking && <option value="off">Desligado</option>}
+          </select>
+        </label>
+        <label>
+          <span>Contexto</span>
+          <select
+            value={t.context}
+            disabled={busy}
+            onChange={(e) => save({ tuning: { target, context: Number(e.target.value) } })}
+            title="O máximo de tokens em cada pedido: o começo de uma conversa longa fica de fora para caber"
+            aria-label={`Contexto ${target === 'chat' ? 'da conversa' : 'da voz'}`}
+          >
+            {(info.contexts || [0]).map((c) => (
+              <option key={c} value={c} disabled={Boolean(server) && c > server}>
+                {c === 0 ? (server ? `Automático (${kTokens(server)} tokens)` : 'Automático') : `${kTokens(c)} tokens`}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+    );
+  };
+  const modelSelect = (id) => {
+    const o = own(id);
+    if (!o) return null;
+    const list = models[id] || [];
+    const all = o.model && !list.some((m) => m.id === o.model) ? [{ id: o.model, name: o.model }, ...list] : list;
+    if (!all.length) return null;
+    return (
+      <label className="agent-pick-model">
+        <span>Modelo de “{o.label}”</span>
+        <select value={o.model || ''} disabled={busy} onChange={(e) => save({ model: e.target.value, modelKey: id })} aria-label={`Modelo da chave ${o.label}`}>
+          {!o.model && <option value="">modelo do app</option>}
+          {all.map((m) => (
+            <option key={m.id} value={m.id}>
+              {m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id}
+            </option>
+          ))}
+        </select>
+      </label>
+    );
+  };
+  return (
+    <div className="agent-pick" ref={ref} role="dialog" aria-label="Modelo do assistente">
+      {!info ? (
+        <p className="agent-pick-note">{err || 'Carregando…'}</p>
+      ) : (
+        <>
+          <div className="agent-pick-row">
+            <span className="agent-pick-title">
+              <MessageSquare size={14} aria-hidden="true" /> Nesta conversa
+            </span>
+            <select value={info.chat} disabled={busy} onChange={(e) => save({ active: e.target.value })} aria-label="Modelo da conversa">
+              {options.map((o) => (
+                <option key={o.id || 'app'} value={o.id} disabled={!o.available && o.id !== info.chat}>
+                  {label(o)}
+                </option>
+              ))}
+            </select>
+            {info.chatUsing && <small className="agent-pick-using">Usando agora: {info.chatUsing}</small>}
+            {modelSelect(info.chat)}
+            {tuningRow('chat')}
+          </div>
+          <div className="agent-pick-row">
+            <span className="agent-pick-title">
+              <AudioLines size={14} aria-hidden="true" /> Nas chamadas de voz
+            </span>
+            <select value={info.voice} disabled={busy} onChange={(e) => save({ voiceKey: e.target.value })} aria-label="Modelo das chamadas de voz">
+              <option value="">O mesmo da conversa</option>
+              {options.map((o) => (
+                <option key={o.id || 'app'} value={o.id || 'app'} disabled={!o.available && (o.id || 'app') !== info.voice}>
+                  {label(o)}
+                </option>
+              ))}
+            </select>
+            {info.voiceUsing && <small className="agent-pick-using">Usando agora: {info.voiceUsing}</small>}
+            {info.voice !== info.chat && modelSelect(info.voice)}
+            {tuningRow('voice')}
+            <small className="agent-pick-note">
+              Vale para o que você pede falando e, nos servidores em que o assistente é o seu, para o assistente dos canais de voz.
+            </small>
+          </div>
+          {err && <p className="agent-pick-error">{err}</p>}
+          <button type="button" className="agent-pick-more" onClick={onMore}>
+            <Settings size={13} aria-hidden="true" /> Pôr uma chave sua ou mudar o resto
+          </button>
+        </>
+      )}
     </div>
   );
 }

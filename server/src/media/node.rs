@@ -55,6 +55,11 @@ pub struct NodeConfig {
     /// Um SearXNG desta máquina para a pesquisa do assistente (`SEARXNG_URL`; padrão: http://127.0.0.1:8888, usado só
     /// se responder). O servidor principal, na nuvem, não alcança a rede de casa: o nó faz a ponte.
     pub searxng: String,
+    /// Repassar o assistente ao LLM do servidor de modelos desta máquina (`MEDIA_LLM=off` desliga; veja
+    /// `crate::local_llm`). Só é usado quando ele responde.
+    pub llm: bool,
+    /// Onde está o LLM (`LLM_URL`; padrão: http://127.0.0.1:8780).
+    pub llm_url: String,
 }
 
 fn voice_url(key: &str, default: &str) -> String {
@@ -64,7 +69,7 @@ fn voice_url(key: &str, default: &str) -> String {
 impl NodeConfig {
     /// `MEDIA_JOIN` (código de pareamento, do Painel → Mídia), `SFU_UDP_PORT` (padrão 3479),
     /// `SFU_PUBLIC_IP`, `MEDIA_SFU=off`, `POT=off`, `MEDIA_MUSIC=off`, `MEDIA_SEARCH=off`, `MEDIA_VOICE=off`,
-    /// `VOICE_ASR_URL`, `VOICE_TTS_URL`, `SEARXNG_URL`.
+    /// `VOICE_ASR_URL`, `VOICE_TTS_URL`, `SEARXNG_URL`, `MEDIA_LLM=off`, `LLM_URL`.
     pub fn from_env(data_dir: PathBuf) -> Result<Self, String> {
         let env = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
         let off = |k: &str| env(k).is_some_and(|v| matches!(v.to_lowercase().as_str(), "0" | "off" | "false" | "no"));
@@ -84,6 +89,8 @@ impl NodeConfig {
             voice_asr: voice_url("VOICE_ASR_URL", crate::voice_models::ASR_DEFAULT),
             voice_tts: voice_url("VOICE_TTS_URL", crate::voice_models::TTS_DEFAULT),
             searxng: voice_url("SEARXNG_URL", SEARXNG_DEFAULT),
+            llm: !off("MEDIA_LLM"),
+            llm_url: voice_url("LLM_URL", crate::local_llm::LLM_DEFAULT),
         })
     }
 
@@ -101,6 +108,8 @@ impl NodeConfig {
             voice_asr: voice_url("VOICE_ASR_URL", crate::voice_models::ASR_DEFAULT),
             voice_tts: voice_url("VOICE_TTS_URL", crate::voice_models::TTS_DEFAULT),
             searxng: voice_url("SEARXNG_URL", SEARXNG_DEFAULT),
+            llm: true,
+            llm_url: voice_url("LLM_URL", crate::local_llm::LLM_DEFAULT),
         })
     }
 }
@@ -150,6 +159,8 @@ struct Shared {
     music_served: std::sync::atomic::AtomicU64,
     /// O ASR e o TTS desta máquina responderam na última conferência (vai no batimento).
     voice_ok: std::sync::atomic::AtomicBool,
+    /// O modelo que o LLM desta máquina serve, se ele respondeu na última conferência (vai no batimento).
+    llm_model: Mutex<Option<(String, u64)>>,
 }
 
 impl MediaNode {
@@ -186,6 +197,7 @@ impl MediaNode {
             pot_served: Default::default(),
             music_served: Default::default(),
             voice_ok: Default::default(),
+            llm_model: Mutex::new(None),
         });
         tokio::spawn(shared.clone().forward_events(rx));
         tokio::spawn(shared.clone().run());
@@ -194,6 +206,9 @@ impl MediaNode {
         }
         if shared.cfg.voice {
             tokio::spawn(shared.clone().watch_voice());
+        }
+        if shared.cfg.llm {
+            tokio::spawn(shared.clone().watch_llm());
         }
         Ok(Arc::new(Self { shared }))
     }
@@ -288,6 +303,9 @@ impl Shared {
         if self.cfg.voice {
             caps.push("voice".into());
         }
+        if self.cfg.llm {
+            caps.push("llm".into());
+        }
         let lan: Vec<String> = crate::tls::lan_addresses().iter().filter(|ip| ip.is_ipv4()).map(|ip| ip.to_string()).collect();
         // O `hello` vai com a hora do servidor: o relógio deste computador pode estar errado (sem sincronizar),
         // e o principal recusa diferenças de mais de um minuto (proteção contra repetir um `hello` antigo).
@@ -361,6 +379,7 @@ impl Shared {
                     let kbps = ((bytes.saturating_sub(prev_bytes.0)) as f64 * 8.0 / 1000.0 / secs) as u64;
                     prev_bytes = (bytes, Instant::now());
                     let pot = self.status.lock().unwrap().pot.clone();
+                    let llm_model = self.llm_model.lock().unwrap().clone();
                     let load = json!({
                         "peers": self.sfu.stats.peers.load(Ordering::Relaxed),
                         "rooms": self.sfu.stats.rooms.load(Ordering::Relaxed),
@@ -369,6 +388,9 @@ impl Shared {
                         "potServed": self.pot_served.load(Ordering::Relaxed),
                         "musicServed": self.music_served.load(Ordering::Relaxed),
                         "voice": self.voice_ok.load(Ordering::Relaxed),
+                        "llm": llm_model.is_some(),
+                        "llmModel": llm_model.as_ref().map(|m| m.0.clone()).unwrap_or_default(),
+                        "llmCtx": llm_model.as_ref().map_or(0, |m| m.1),
                     });
                     sink.send(TMsg::Text(json!({ "t": "beat", "load": load }).to_string().into())).await.map_err(|e| format!("ligação caiu: {e}"))?;
                 }
@@ -484,6 +506,8 @@ impl Shared {
                 }
             }
             "voice.status" if self.cfg.voice => crate::voice_models::probe(&self.cfg.voice_asr, &self.cfg.voice_tts).await,
+            "llm.status" if self.cfg.llm => crate::local_llm::probe(&self.cfg.llm_url).await,
+            "llm.chat" if self.cfg.llm => crate::local_llm::chat(&self.cfg.llm_url, &d["body"]).await,
             "music.resolve" if self.cfg.music => self.music.resolve(&d).await,
             "music.info" if self.cfg.music => self.music.info(&d).await,
             "music.search" if self.cfg.music => self.music.search(&d).await,
@@ -526,6 +550,29 @@ impl Shared {
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(if ok { 30 } else { 60 })) => {}
+                _ = self.stop.cancelled() => return,
+            }
+        }
+    }
+
+    /// Confere de tempos em tempos se o LLM desta máquina responde e qual modelo ele serve (ele sobe sob demanda e
+    /// pode trocar de modelo): o principal só manda o assistente para cá quando ele responde.
+    async fn watch_llm(self: Arc<Self>) {
+        let mut was: Option<Option<(String, u64)>> = None;
+        loop {
+            let v = crate::local_llm::probe(&self.cfg.llm_url).await;
+            let now = (v["ok"] == true).then(|| (v["model"].as_str().unwrap_or_default().to_string(), v["ctx"].as_u64().unwrap_or(0)));
+            *self.llm_model.lock().unwrap() = now.clone();
+            if was.as_ref() != Some(&now) {
+                match &now {
+                    Some((m, ctx)) => self.logs.info(format!("Nó de mídia: LLM do servidor de modelos encontrado ({m}, contexto de {ctx} tokens)")),
+                    None if was.is_some() => self.logs.warn("Nó de mídia: o LLM do servidor de modelos parou de responder"),
+                    None => {}
+                }
+                was = Some(now.clone());
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(if now.is_some() { 20 } else { 45 })) => {}
                 _ = self.stop.cancelled() => return,
             }
         }
