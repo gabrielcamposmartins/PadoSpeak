@@ -1,5 +1,10 @@
 <!-- Notas de atualização mostradas no app (botão "!" no Início). A versão mais nova fica no topo. -->
 
+## 1.22.0 — 06/12/2026
+
+### Correções
+- Pequenos ajustes e correções.
+
 ## 1.21.0 — 05/12/2026
 
 ### Novidades
