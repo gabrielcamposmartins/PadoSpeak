@@ -39,6 +39,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tower::ServiceExt;
@@ -75,6 +76,8 @@ struct Recent {
     at: i64,
     tz: i64,
     quality: Option<String>,
+    /// A aba do app que fez o último pedido (a ligação acontece nela, não em todos os aparelhos da pessoa).
+    tab: Option<String>,
 }
 static RECENT: Mutex<Option<HashMap<String, Recent>>> = Mutex::new(None);
 /// Até quanto do relatório da chamada fica guardado (ele vai para o modelo só se ele pedir).
@@ -92,7 +95,7 @@ pub(crate) fn note_tz(user_id: &str, tz: i64) {
     match map.get_mut(user_id) {
         Some(r) => r.tz = tz,
         None => {
-            map.insert(user_id.to_string(), Recent { at: crate::now_ms(), tz, quality: None });
+            map.insert(user_id.to_string(), Recent { at: crate::now_ms(), tz, quality: None, tab: None });
         }
     }
 }
@@ -411,6 +414,21 @@ async fn auto_mode(app: &App, user_id: &str) -> bool {
         .ok()
         .flatten()
         .is_some_and(|v| v != 0)
+}
+
+/// As palavras que fazem o assistente da janela parar de falar (Configurações → Assistente; sem escolha, as de sempre).
+pub(crate) async fn stop_words_pref(app: &App, user_id: &str) -> Vec<String> {
+    let raw = app
+        .db
+        .query_one("SELECT stop_words FROM agent_prefs WHERE user_id = ?1", [user_id], |r| r.get::<Option<String>>(0))
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    match raw.and_then(|r| serde_json::from_str::<Vec<String>>(&r).ok()) {
+        Some(list) => list,
+        None => crate::voice_agent::default_stop_words(),
+    }
 }
 
 /// O que a pessoa escolheu para as chamadas de voz (vazio = o mesmo da conversa).
@@ -1112,6 +1130,8 @@ async fn my_view(app: &App, me: &User) -> ApiResult<Value> {
         "models": suggested(),
         "auto": auto_mode(app, &me.id).await,
         "mcp": mcp_on(app, &me.id).await,
+        "stopWords": stop_words_pref(app, &me.id).await,
+        "stopWordsDefault": crate::voice_agent::default_stop_words(),
     }))
 }
 
@@ -1138,6 +1158,9 @@ struct MyBody {
     auto: Option<bool>,
     /// Deixar outros programas do computador usarem o assistente pelo MCP do app do Windows.
     mcp: Option<bool>,
+    /// As palavras que fazem o assistente parar de falar (a lista inteira; vazia = as de sempre).
+    #[serde(rename = "stopWords")]
+    stop_words: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -1227,6 +1250,15 @@ async fn save_my_settings(State(app): AppState, AuthUser(me, _): AuthUser, Json(
             .execute(
                 "INSERT INTO agent_prefs (user_id, auto) VALUES (?1, ?2) ON CONFLICT(user_id) DO UPDATE SET auto = excluded.auto",
                 libsql::params![me.id.as_str(), i64::from(on)],
+            )
+            .await?;
+    }
+    if let Some(list) = &body.stop_words {
+        let saved = if list.is_empty() { None } else { Some(serde_json::to_string(&crate::voice_agent::clean_stop_words(list)?).unwrap_or_default()) };
+        app.db
+            .execute(
+                "INSERT INTO agent_prefs (user_id, stop_words) VALUES (?1, ?2) ON CONFLICT(user_id) DO UPDATE SET stop_words = excluded.stop_words",
+                libsql::params![me.id.as_str(), saved],
             )
             .await?;
     }
@@ -1367,6 +1399,44 @@ async fn my_models(State(app): AppState, AuthUser(me, _): AuthUser, Query(q): Qu
     Ok(Json(list_models(key.as_ref()).await))
 }
 
+// ---------- O servidor de modelos fora do ar ----------
+
+/// O ASR e o TTS de `VOICE_ASR_URL`/`VOICE_TTS_URL` (conferidos a cada 30 s, para o aviso não esperar a cada pedido).
+static DIRECT_VOICE: Mutex<Option<(std::time::Instant, bool, bool)>> = Mutex::new(None);
+
+/// O que está fora do ar no servidor de modelos (para o ponto de exclamação do assistente): o LLM, o ASR e o TTS.
+/// `null` = este app não usa aquele serviço (nenhum nó anuncia, nem o endereço direto). `llmUsed`: o LLM do servidor
+/// de modelos é o que esta pessoa (ou o app) usa no assistente.
+pub async fn models_health(app: &App, me: &User) -> Value {
+    let (mut asr, mut tts, mut llm_ok) = app.media.models_health();
+    if let Some((a, t)) = crate::voice_models::direct() {
+        let seen = *DIRECT_VOICE.lock().unwrap();
+        let cached = seen.filter(|(at, _, _)| at.elapsed() < Duration::from_secs(30));
+        let (ao, to) = match cached {
+            Some((_, a, t)) => (a, t),
+            None => {
+                let v = crate::voice_models::probe(&a, &t).await;
+                let got = (v["asr"]["ok"] == true, v["tts"]["ok"] == true);
+                *DIRECT_VOICE.lock().unwrap() = Some((std::time::Instant::now(), got.0, got.1));
+                got
+            }
+        };
+        asr = Some(ao);
+        tts = Some(to);
+    }
+    if crate::local_llm::direct().is_some() {
+        llm_ok = Some(crate::local_llm::available(app).await.is_some());
+    }
+    let mut used = false;
+    if llm_ok.is_some() && !me.guest {
+        let key_id = prefs(app, &me.id).await.map(|p| p.0).unwrap_or_default();
+        let voice = voice_pref(app, &me.id).await;
+        let active = app.db.get_setting(SETTING_ACTIVE).await.ok().flatten().unwrap_or_default();
+        used = key_id == LOCAL_KEY_ID || voice == LOCAL_KEY_ID || active == LOCAL_KEY_ID;
+    }
+    json!({ "llm": llm_ok, "asr": asr, "tts": tts, "llmUsed": used })
+}
+
 // ---------- A conversa guardada ----------
 
 struct Turn {
@@ -1499,14 +1569,37 @@ async fn visible(app: &App, user: &User) -> ApiResult<Value> {
         }
         let (text, sources) = answer_text(&t.content);
         let mut actions = Vec::new();
-        for b in blocks(&t.content).filter(|b| b["type"] == "tool_use" || b["type"] == "server_tool_use") {
-            let id = b["id"].as_str().unwrap_or_default();
-            let name = b["name"].as_str().unwrap_or_default();
-            actions.push(json!({
-                "label": label_of(app, id, name, &b["input"]).await,
-                "ok": results.get(id).copied(),
-            }));
+        // na ordem em que aconteceram: o texto, as ferramentas, mais texto…
+        let mut parts: Vec<Value> = Vec::new();
+        let mut joined = false;
+        for b in blocks(&t.content) {
+            match b["type"].as_str() {
+                Some("text") => {
+                    let piece = b["text"].as_str().unwrap_or_default();
+                    match parts.last_mut().filter(|p| joined && p["kind"] == "text") {
+                        Some(p) => p["text"] = json!(format!("{}{piece}", p["text"].as_str().unwrap_or_default())),
+                        None => parts.push(json!({ "kind": "text", "text": piece })),
+                    }
+                    joined = true;
+                }
+                Some("thinking") | Some("redacted_thinking") => {}
+                Some("tool_use") | Some("server_tool_use") => {
+                    let id = b["id"].as_str().unwrap_or_default();
+                    let name = b["name"].as_str().unwrap_or_default();
+                    let action = json!({ "label": label_of(app, id, name, &b["input"]).await, "ok": results.get(id).copied(), "tool": name });
+                    actions.push(action.clone());
+                    let mut part = action;
+                    part["kind"] = json!("tool");
+                    parts.push(part);
+                    joined = false;
+                }
+                _ => joined = false,
+            }
         }
+        for p in parts.iter_mut().filter(|p| p["kind"] == "text") {
+            p["text"] = json!(p["text"].as_str().unwrap_or_default().trim());
+        }
+        parts.retain(|p| p["kind"] != "text" || p["text"].as_str().is_some_and(|t| !t.is_empty()));
         if text.is_empty() && actions.is_empty() {
             continue;
         }
@@ -1524,6 +1617,15 @@ async fn visible(app: &App, user: &User) -> ApiResult<Value> {
                 if let Some(list) = prev["actions"].as_array_mut() {
                     list.extend(actions);
                 }
+                if let Some(list) = prev["parts"].as_array_mut() {
+                    for p in parts {
+                        // texto seguido de texto (outra volta, sem ferramenta no meio): o mesmo balão
+                        match list.last_mut().filter(|l| l["kind"] == "text" && p["kind"] == "text") {
+                            Some(l) => l["text"] = json!(format!("{}\n\n{}", l["text"].as_str().unwrap_or_default(), p["text"].as_str().unwrap_or_default())),
+                            None => list.push(p),
+                        }
+                    }
+                }
                 if let Some(list) = prev["sources"].as_array_mut() {
                     for s in sources {
                         if !list.iter().any(|x| x["url"] == s["url"]) {
@@ -1532,7 +1634,7 @@ async fn visible(app: &App, user: &User) -> ApiResult<Value> {
                     }
                 }
             }
-            None => items.push(json!({ "role": "assistant", "text": text, "actions": actions, "sources": sources })),
+            None => items.push(json!({ "role": "assistant", "text": text, "actions": actions, "parts": parts, "sources": sources })),
         }
     }
     let busy = is_busy(&user.id);
@@ -1547,6 +1649,9 @@ async fn visible(app: &App, user: &User) -> ApiResult<Value> {
     }
     let using = resolve(app, user).await?;
     let error = if busy { None } else { LAST_ERROR.lock().unwrap().as_ref().and_then(|m| m.get(&user.id).cloned()) };
+    let live = if busy { LIVE.lock().unwrap().as_ref().and_then(|m| m.get(&user.id)).map(|l| json!({ "round": l.round, "text": l.text })) } else { None };
+    let round_done = ROUND_DONE.lock().unwrap().as_ref().and_then(|m| m.get(&user.id).copied()).unwrap_or(0);
+    let context = context_view(app, user, &turns, using.as_ref()).await;
     Ok(json!({
         "ready": using.is_some(),
         "appBlocked": using.is_none() && app_key(app).await?.is_some() && !app_allowed(app, user).await?,
@@ -1560,6 +1665,10 @@ async fn visible(app: &App, user: &User) -> ApiResult<Value> {
         "error": error,
         "auto": auto_mode(app, &user.id).await,
         "full": turns.len() as i64 >= MAX_TURNS,
+        "live": live,
+        "roundDone": round_done,
+        "context": context,
+        "health": models_health(app, user).await,
         // falar com o assistente na janela (o servidor de modelos de voz está ao alcance; veja `crate::voice_agent`)
         "voice": crate::voice_models::route(app).is_some(),
     }))
@@ -1578,6 +1687,9 @@ async fn reset(State(app): AppState, AuthUser(me, _): AuthUser) -> ApiResult<Jso
     }
     app.db.execute("DELETE FROM agent_turns WHERE user_id = ?1", [me.id.as_str()]).await?;
     set_error(&me.id, None);
+    if let Some(m) = CTX_USE.lock().unwrap().as_mut() {
+        m.remove(&me.id);
+    }
     Ok(Json(visible(&app, &me).await?))
 }
 
@@ -1605,6 +1717,9 @@ struct SendBody {
     /// Na chamada: o relatório técnico medido no aparelho (`call_quality` lê).
     #[serde(default)]
     call_quality: Option<String>,
+    /// A aba do app que pediu (`call_user` liga dela).
+    #[serde(default)]
+    tab: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -1629,6 +1744,99 @@ impl Drop for BusyGuard {
 
 fn is_busy(user_id: &str) -> bool {
     BUSY.lock().unwrap().as_ref().is_some_and(|b| b.contains(user_id))
+}
+
+/// O texto que o assistente está escrevendo agora (a resposta em partes), por pessoa: o balão aberto no meio do pedido
+/// recebe o que já veio (`live` em `GET /api/agent`), e os pedaços seguintes chegam por `agent:delta`.
+struct Live {
+    round: u64,
+    text: String,
+}
+static LIVE: Mutex<Option<HashMap<String, Live>>> = Mutex::new(None);
+/// Cada volta com o modelo tem um número (o app junta os pedaços da mesma volta).
+static ROUND: AtomicU64 = AtomicU64::new(1);
+/// A última volta de cada pessoa que já virou turno guardado (o app descarta o texto ao vivo dela).
+static ROUND_DONE: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+/// Tira o texto ao vivo da pessoa quando a volta acaba (deu certo ou não).
+struct LiveGuard(String);
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        if let Some(m) = LIVE.lock().unwrap().as_mut() {
+            m.remove(&self.0);
+        }
+    }
+}
+
+/// Junta os pedaços do texto que chegam do modelo e manda ao app a cada ~60 ms (`agent:delta`: a volta, onde o
+/// pedaço começa, em unidades de texto do JavaScript, e o pedaço).
+fn forward_live(app: &Arc<App>, user_id: &str, round: u64) -> (llm::TextSink, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (app, uid) = (app.clone(), user_id.to_string());
+    let task = tokio::spawn(async move {
+        let mut at = 0usize;
+        while let Some(first) = rx.recv().await {
+            let mut d = first;
+            let wait = tokio::time::sleep(Duration::from_millis(60));
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    _ = &mut wait => break,
+                    more = rx.recv() => match more {
+                        Some(t) => d.push_str(&t),
+                        None => break,
+                    },
+                }
+            }
+            {
+                let mut m = LIVE.lock().unwrap();
+                let live = m.get_or_insert_with(HashMap::new).entry(uid.clone()).or_insert_with(|| Live { round, text: String::new() });
+                if live.round != round {
+                    *live = Live { round, text: String::new() };
+                }
+                live.text.push_str(&d);
+            }
+            app.hub.to_user(&uid, "agent:delta", json!({ "round": round, "at": at, "d": d }));
+            at += d.encode_utf16().count();
+        }
+    });
+    (tx, task)
+}
+
+/// Quanto do contexto a conversa de cada pessoa ocupa: (tokens do último pedido com a resposta, limite, se o
+/// número veio da API).
+static CTX_USE: Mutex<Option<HashMap<String, (u64, u64, bool)>>> = Mutex::new(None);
+
+/// O limite de contexto: o escolhido (ou o do servidor de modelos); no automático sem limite conhecido, o comum do
+/// provedor (aproximado). Devolve o limite e se ele é conhecido.
+fn context_limit(using: &Resolved) -> (u64, bool) {
+    match using.budget().0 {
+        0 if using.kind() == llm::Kind::Anthropic => (200_000, false),
+        0 => (128_000, false),
+        b => (b as u64, true),
+    }
+}
+
+fn note_context(user_id: &str, used: u64, using: &Resolved, exact: bool) {
+    let (max, _) = context_limit(using);
+    CTX_USE.lock().unwrap().get_or_insert_with(HashMap::new).insert(user_id.to_string(), (used, max, exact));
+}
+
+/// Para o anel de contexto do balão: o último pedido medido; sem ele (conversa nova, servidor reiniciado), uma
+/// estimativa pela conversa guardada, o texto de sistema e as ferramentas.
+async fn context_view(app: &App, me: &User, turns: &[Turn], using: Option<&Resolved>) -> Value {
+    let Some(using) = using else { return Value::Null };
+    let (max, known) = context_limit(using);
+    let hit = CTX_USE.lock().unwrap().as_ref().and_then(|m| m.get(&me.id).copied());
+    if let Some((used, _, exact)) = hit {
+        return json!({ "used": used, "max": max, "known": known, "exact": exact });
+    }
+    let ctx = Ctx::load(app, me).await;
+    let tools: Vec<Value> = tool_defs(&ctx).into_iter().map(|t| t.wire()).collect();
+    let messages: Vec<Value> = turns.iter().map(|t| json!({ "role": t.role, "content": t.content })).collect();
+    let used = (llm::tokens(&json!(system_for(ctx.app_admin))) + llm::tokens(&json!(tools)) + llm::tokens(&json!(messages))) as u64;
+    note_context(&me.id, used, using, false);
+    json!({ "used": used, "max": max, "known": known, "exact": false })
 }
 
 /// O erro do último pedido de cada pessoa (o trabalho roda em segundo plano: o app lê quando ele termina).
@@ -1689,7 +1897,8 @@ async fn send(State(app): AppState, AuthUser(me, token): AuthUser, Json(body): J
         return Err(bad("Esta conversa ficou longa demais: comece uma nova"));
     }
     let quality = body.call_quality.as_deref().map(str::trim).filter(|q| !q.is_empty()).map(|q| q.chars().take(MAX_QUALITY).collect());
-    RECENT.lock().unwrap().get_or_insert_with(HashMap::new).insert(me.id.clone(), Recent { at: crate::now_ms(), tz: body.tz_offset.clamp(-14 * 60, 14 * 60), quality });
+    let tab = safe_id(body.tab.as_deref()).map(str::to_string);
+    RECENT.lock().unwrap().get_or_insert_with(HashMap::new).insert(me.id.clone(), Recent { at: crate::now_ms(), tz: body.tz_offset.clamp(-14 * 60, 14 * 60), quality, tab });
     let mut content = Vec::new();
     // Chamadas sem resposta (a pessoa mandou outra mensagem no lugar de confirmar): a API exige uma resposta
     // para cada uma, antes do texto novo.
@@ -1754,6 +1963,8 @@ pub struct VoiceAsk {
     pub channel_id: Option<String>,
     /// text, voice, dm, friends, call, home
     pub page: String,
+    /// A aba do app que pediu (`call_user` liga dela).
+    pub tab: Option<String>,
 }
 
 /// A resposta de um pedido falado: o texto para falar e se o assistente parou esperando a pessoa confirmar.
@@ -1787,8 +1998,10 @@ pub async fn ask_by_voice(app: &Arc<App>, me: &User, token: &str, text: &str, at
         channel_id: safe_id(at.channel_id.as_deref()).map(str::to_string),
         page: Page { kind: at.page.chars().take(20).collect() },
         call_quality: None,
+        tab: at.tab.clone(),
     };
-    RECENT.lock().unwrap().get_or_insert_with(HashMap::new).insert(me.id.clone(), Recent { at: crate::now_ms(), tz: body.tz_offset.clamp(-14 * 60, 14 * 60), quality: None });
+    let tab = safe_id(at.tab.as_deref()).map(str::to_string);
+    RECENT.lock().unwrap().get_or_insert_with(HashMap::new).insert(me.id.clone(), Recent { at: crate::now_ms(), tz: body.tz_offset.clamp(-14 * 60, 14 * 60), quality: None, tab });
     let mut content = Vec::new();
     for c in pending_calls(&turns) {
         content.push(tool_result(&c["id"], Err("A pessoa não confirmou esta ação e fez outro pedido; ela não foi feita.".into())));
@@ -2003,6 +2216,7 @@ async fn server_loop(
         channel_id: Some(ask.channel_id.clone()),
         page: Page { kind: if ask.voice { "voice".into() } else { "text".into() } },
         call_quality: None,
+        tab: None,
     };
     let who = crate::models::plain_text(&me.display_name);
     let place = if ask.voice {
@@ -2577,8 +2791,12 @@ async fn run(app: &Arc<App>, me: &User, token: &str, using: &Resolved) -> Result
             "cache_control": { "type": "ephemeral" },
         });
         status(app, me, "Pensando…");
-        let res = match llm::call(&http, using, &body).await {
-            Ok(v) => v,
+        // o texto da resposta vem em partes e aparece no balão enquanto é gerado
+        let round = ROUND.fetch_add(1, Ordering::Relaxed);
+        let _live = LiveGuard(me.id.clone());
+        let (sink, forwarding) = forward_live(app, &me.id, round);
+        let got = match llm::call_streaming(&http, using, &body, Some(&sink)).await {
+            Ok(v) => Ok(v),
             // a organização da chave não liberou a pesquisa na internet: segue sem ela (e não tenta mais)
             Err(f) if web.is_some() && f.status == 400 && f.detail.to_lowercase().contains("web_search") => {
                 eprintln!("assistente: a pesquisa na internet foi recusada para esta chave; seguindo sem ela");
@@ -2587,11 +2805,23 @@ async fn run(app: &Arc<App>, me: &User, token: &str, using: &Resolved) -> Result
                 tools.retain(|t| t["name"] != "web_search");
                 own_web = own_search(app, &me.id, &mut tools).await;
                 body["tools"] = json!(tools);
-                llm::call(&http, using, &body).await.map_err(|f| f.message)?
+                llm::call_streaming(&http, using, &body, Some(&sink)).await
             }
-            Err(f) => return Err(f.message),
+            Err(f) => Err(f),
         };
+        drop(sink);
+        let _ = forwarding.await;
+        let res = got.map_err(|f| f.message)?;
         record_usage(app, &me.id, using.own, &res).await;
+        // o anel de contexto: o pedido que acabou de ir (com a resposta), como a API contou
+        let u = &res["usage"];
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        let used = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens") + n("output_tokens");
+        if used > 0 {
+            note_context(&me.id, used, using, true);
+        } else {
+            note_context(&me.id, llm::tokens(&body) as u64, using, false);
+        }
         let stop = res["stop_reason"].as_str().unwrap_or_default().to_string();
         let content = res.get("content").cloned().unwrap_or_else(|| json!([]));
         if stop == "refusal" {
@@ -2601,6 +2831,10 @@ async fn run(app: &Arc<App>, me: &User, token: &str, using: &Resolved) -> Result
         if content.as_array().is_some_and(|a| !a.is_empty()) {
             save_turn(app, &me.id, "assistant", &content).await.map_err(|e| e.1)?;
         }
+        // a volta virou turno guardado: o balão troca o texto ao vivo pelo guardado (e mostra as ferramentas)
+        ROUND_DONE.lock().unwrap().get_or_insert_with(HashMap::new).insert(me.id.clone(), round);
+        drop(_live);
+        app.hub.to_user(&me.id, "agent:step", json!({ "round": round }));
         // A pesquisa na internet roda no servidor da Anthropic, num laço próprio: quando ele para no meio
         // (`pause_turn`), manda de novo como está (o turno já guardado) e ela continua de onde parou.
         if stop == "pause_turn" {
@@ -2632,6 +2866,7 @@ async fn run(app: &Arc<App>, me: &User, token: &str, using: &Resolved) -> Result
             results.push(tool_result(&c.id, r));
         }
         save_turn(app, &me.id, "user", &Value::Array(results)).await.map_err(|e| e.1)?;
+        app.hub.to_user(&me.id, "agent:step", json!({}));
     }
     Err("O assistente parou depois de muitos passos seguidos. Peça para ele continuar, se precisar.".into())
 }
@@ -2730,6 +2965,7 @@ pub(crate) fn needs_confirm(name: &str) -> bool {
             | "assistant_access"
             | "send_message"
             | "send_nudge"
+            | "call_user"
             | "send_notification"
             | "update_server"
             | "update_channel"
@@ -3249,6 +3485,25 @@ pub(crate) fn tool_defs(ctx: &Ctx) -> Vec<Tool> {
                 &["server_id", "user_id", "action"],
             ),
         });
+        // ligar como a pessoa (o app dela entra na chamada); no assistente do servidor, não (ele age por quem falou na
+        // chamada do servidor, e ligar tiraria a pessoa de lá)
+        if ctx.server_guild.is_none() {
+            t.push(Tool {
+                name: "call_user",
+                desc: "Liga (chamada de voz) para alguém em nome da pessoa, como o botão de ligar da conversa direta: o app de \
+                       quem pede entra na chamada da conversa direta com essa pessoa e ela recebe o toque. Para \"ligue para o \
+                       fulano\". Passe user_id (de list_conversations ou get_server) ou name (o nome ou o usuário: procura entre \
+                       os amigos, as conversas diretas e quem está nos mesmos servidores; com mais de uma pessoa parecida, \
+                       devolve a lista para perguntar qual). A pessoa confirma antes.",
+                schema: obj(
+                    json!({
+                        "user_id": { "type": "string", "description": "Quem recebe a ligação" },
+                        "name": { "type": "string", "description": "Ou: o nome ou usuário da pessoa" },
+                    }),
+                    &[],
+                ),
+            });
+        }
         t.push(Tool {
             name: "call_quality",
             desc: "Os dados técnicos da chamada em que a pessoa está, medidos no aparelho dela no momento do pedido: o modo \
@@ -3537,6 +3792,26 @@ pub(crate) async fn execute(app: &Arc<App>, me: &User, token: &str, ctx: &Ctx, n
                 (n, 0) => format!("A atenção foi chamada ({n} {}).", if n == 1 { "pessoa" } else { "pessoas" }),
                 (n, x) => format!("A atenção foi chamada para {n}; {x} não aceita(m) agora."),
             }))
+        }
+        "call_user" => {
+            let user = match text_of(input, "user_id") {
+                Some(_) => id_of(input, "user_id")?,
+                None => find_contact(app, me, &need(input, "name").map_err(|_| "Diga quem (user_id ou name)".to_string())?).await?,
+            };
+            if user == me.id {
+                return Err("Não dá para ligar para você mesmo.".into());
+            }
+            if !app.hub.has_conn(&me.id) {
+                return Err("O app de quem pediu precisa estar aberto para ligar.".into());
+            }
+            let name = name_of(app, "users", &user).await.ok_or("Essa pessoa não existe")?;
+            let dm = call(app, token, Method::POST, "/api/dms", Some(json!({ "userId": user }))).await?;
+            let dm_id = dm["id"].as_str().ok_or("Não deu para abrir a conversa")?.to_string();
+            let tab = RECENT.lock().unwrap().as_ref().and_then(|m| m.get(&me.id)).and_then(|r| r.tab.clone());
+            // o app (a aba que pediu) entra na chamada da conversa; entrar faz tocar para a outra pessoa
+            app.hub.to_user(&me.id, "agent:action", json!({ "type": "call", "userId": user, "dmId": dm_id, "tab": tab }));
+            let away = if app.hub.has_conn(&user) { "" } else { " A pessoa está sem o app aberto agora: o toque chega quando ela abrir, se a chamada continuar." };
+            Ok(json!(format!("Ligando para {name}: o app de quem pediu entrou na chamada da conversa direta e o toque foi para {name}.{away}")))
         }
         "pin_message" => {
             let id = id_of(input, "message_id")?;
@@ -4116,9 +4391,41 @@ async fn name_of(app: &App, table: &str, id: &str) -> Option<String> {
 const NOT_SCHEDULABLE: [&str; 5] = ["schedule_message", "schedule_action", "schedule_task", "cancel_scheduled", "list_scheduled"];
 /// Numa tarefa do assistente (que roda sozinha, sem a pessoa para confirmar), o que apaga, tira do servidor ou
 /// mexe em permissões não roda: isso vai como ação exata (`schedule_action`), que a pessoa confirmou como é.
-const NOT_IN_TASKS: [&str; 10] = [
+/// Acha a pessoa pelo nome (ou usuário) entre os amigos, as conversas diretas e quem está nos mesmos servidores: o
+/// nome igual vale primeiro; sem ele, um pedaço do nome. Com mais de uma, devolve a lista para o modelo perguntar.
+async fn find_contact(app: &App, me: &User, name: &str) -> Result<String, String> {
+    let want = crate::voice_agent::normalize(name.trim().trim_start_matches('@'));
+    if want.is_empty() {
+        return Err("Diga o nome da pessoa".into());
+    }
+    let sql = format!(
+        "SELECT {USER_COLS} FROM users u WHERE u.id != ?1 AND ( \
+           u.id IN (SELECT CASE WHEN user_a = ?1 THEN user_b ELSE user_a END FROM friendships WHERE (user_a = ?1 OR user_b = ?1) AND status = 'accepted') \
+           OR u.id IN (SELECT CASE WHEN user_a = ?1 THEN user_b ELSE user_a END FROM dm_channels WHERE user_a = ?1 OR user_b = ?1) \
+           OR u.id IN (SELECT b.user_id FROM guild_members a JOIN guild_members b ON a.guild_id = b.guild_id WHERE a.user_id = ?1) \
+         ) LIMIT 3000"
+    );
+    let people = app.db.query_all(&sql, [me.id.as_str()], user_from_row).await.map_err(|e| e.to_string())?;
+    let names = |u: &User| [crate::voice_agent::normalize(&crate::models::plain_text(&u.display_name)), crate::voice_agent::normalize(&u.username)];
+    let exact: Vec<&User> = people.iter().filter(|u| names(u).contains(&want)).collect();
+    let pick: Vec<&User> = if exact.is_empty() {
+        people.iter().filter(|u| names(u).iter().any(|n| n.split(' ').any(|w| w.starts_with(&want)) || n.contains(&want))).collect()
+    } else {
+        exact
+    };
+    match pick.as_slice() {
+        [one] => Ok(one.id.clone()),
+        [] => Err(format!("Não achei ninguém chamado \"{}\" entre os amigos, as conversas e os servidores da pessoa.", name.trim())),
+        many => Err(format!(
+            "Há mais de uma pessoa com esse nome; pergunte qual e chame de novo com o user_id: {}",
+            many.iter().take(8).map(|u| format!("{} (@{}, id {})", crate::models::plain_text(&u.display_name), u.username, u.id)).collect::<Vec<_>>().join("; ")
+        )),
+    }
+}
+
+const NOT_IN_TASKS: [&str; 11] = [
     "edit_message", "delete_message", "delete_channel", "delete_server", "leave_server", "delete_file", "delete_role", "set_member_permissions",
-    "edit_member_permissions", "assistant_access",
+    "edit_member_permissions", "assistant_access", "call_user",
 ];
 
 /// A repetição pedida (minutos), se esta pessoa pode repetir (veja `Ctx::can_repeat`).
@@ -4400,6 +4707,14 @@ pub(crate) async fn describe(app: &App, name: &str, input: &Value) -> String {
             };
             format!("Mandar mensagem para {to}")
         }
+        "call_user" => {
+            let to = match s("user_id") {
+                id if !id.is_empty() => name_of(app, "users", &id).await.unwrap_or_else(|| "alguém".into()),
+                _ if !s("name").is_empty() => s("name"),
+                _ => "alguém".into(),
+            };
+            format!("Ligar para {to}")
+        }
         "send_nudge" => {
             let to = if !s("channel_id").is_empty() {
                 channel(s("channel_id")).await
@@ -4590,6 +4905,11 @@ mod tests {
             assert!(tool_defs(&pelo_servidor).iter().any(|t| t.name == name), "{name}");
         }
         assert!(needs_confirm("send_nudge"));
+        assert!(needs_confirm("call_user") && NOT_IN_TASKS.contains(&"call_user"), "ligar pede confirmação e não roda em tarefas");
+        let me = Ctx { app_admin: false, owner: false, modules: crate::modules::Modules::default(), repeat: "admins", auto: false, server_guild: None };
+        assert!(tool_defs(&me).iter().any(|t| t.name == "call_user"));
+        let server = Ctx { server_guild: Some("g".into()), ..me };
+        assert!(!tool_defs(&server).iter().any(|t| t.name == "call_user"), "o assistente do servidor não liga");
         // repetir: só administradores do app; agendar uma vez vale para todos
         let rep = json!({ "repeat_minutes": 1440 });
         assert!(repeat_of(&comum, &rep).is_err());

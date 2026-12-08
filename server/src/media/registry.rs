@@ -428,6 +428,30 @@ impl Registry {
         list.first().map(|(id, l)| ((*id).clone(), l.load["llmModel"].as_str().unwrap_or_default().to_string(), l.load["llmCtx"].as_u64().unwrap_or(0) as u32))
     }
 
+    /// O nó está ligado e anunciou `cap`.
+    pub fn has_cap(&self, id: &str, cap: &str) -> bool {
+        let s = self.inner.lock().unwrap();
+        s.links.get(id).is_some_and(|l| l.last_beat.elapsed() <= DEAD_AFTER && l.caps.iter().any(|c| c == cap))
+    }
+
+    /// O servidor de modelos visto pelos nós (para o aviso de fora do ar): `None` se nenhum nó ligado anuncia o
+    /// serviço; senão, se algum disse no último batimento que ele responde. Devolve (ASR, TTS, LLM).
+    pub fn models_health(&self) -> (Option<bool>, Option<bool>, Option<bool>) {
+        let s = self.inner.lock().unwrap();
+        let live: Vec<&Link> = s.links.values().filter(|l| l.last_beat.elapsed() <= DEAD_AFTER).collect();
+        let voice: Vec<&&Link> = live.iter().filter(|l| l.caps.iter().any(|c| c == "voice")).collect();
+        // nós antigos só dizem `voice` (o ASR e o TTS juntos)
+        let part = |key: &str| -> Option<bool> {
+            if voice.is_empty() {
+                return None;
+            }
+            Some(voice.iter().any(|l| l.load[key].as_bool().or_else(|| l.load["voice"].as_bool()) == Some(true)))
+        };
+        let llm: Vec<&&Link> = live.iter().filter(|l| l.caps.iter().any(|c| c == "llm")).collect();
+        let llm = (!llm.is_empty()).then(|| llm.iter().any(|l| l.load["llm"].as_bool() == Some(true)));
+        (part("voiceAsr"), part("voiceTts"), llm)
+    }
+
     /// O nome de um nó ligado (o do painel).
     pub fn node_name(&self, id: &str) -> Option<String> {
         self.inner.lock().unwrap().links.get(id).map(|l| l.name.clone())

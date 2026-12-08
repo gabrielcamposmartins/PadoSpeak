@@ -21,7 +21,8 @@ import { NearbyProbe, deviceLabel } from './lib/nearby.js';
 import { voiceOn, musicOn, rolesOn } from './modules.js';
 import { GestureController } from './lib/gestures/controller.js';
 import { showFx, GESTURE_FX } from './lib/callfx.js';
-import { startListening, playSpeech, stopSpeech, setSpeechVolume } from './lib/voiceAgent.js';
+import { startListening, playSpeech, stopSpeech, setSpeechVolume, onSpeechChange } from './lib/voiceAgent.js';
+import { TAB_ID } from './lib/tab.js';
 
 /*
  * Conexões
@@ -558,6 +559,11 @@ export function createConnStore({ key, kind, base, primary = false }) {
     agentAllowed: null, // o assistente está liberado para mim (o dono pode liberar só para algumas pessoas)
     agentOpen: false, // o balão do assistente aberto por cima da tela
     agentFocus: 0, // muda para o balão pôr o cursor na caixa de mensagem (atalho do assistente)
+    // O texto que o assistente está escrevendo agora (a resposta chega em partes): { round, text }. Fica na loja para
+    // continuar chegando com o balão fechado.
+    agentLive: null,
+    agentStepTick: 0, // muda a cada passo do assistente (uma resposta ou ferramentas guardadas): o balão recarrega
+    agentSpeaking: false, // alguma resposta do assistente está tocando agora
     // Assistente nos canais de voz (veja server/src/voice_agent.rs): guildId -> { enabled, word, available }, e
     // na chamada de agora: a escuta (state: connecting | listening | armed | off; partial; word) e a última
     // resposta ({ by, state: thinking | speak | error, ask, text, at }).
@@ -1270,8 +1276,13 @@ export function createConnStore({ key, kind, base, primary = false }) {
         callListener?.ctl.setPaused(Boolean(paused));
       });
       // Alguém da chamada falou com o assistente: o que pediu, e a resposta falada para todos (menos quem ensurdeceu).
-      rt.on('agent:voice-call', ({ channelId, by, state, ask, text, id } = {}) => {
+      rt.on('agent:voice-call', ({ channelId, by, state, ask, text, id, word } = {}) => {
         if (!primary || get().voice?.channelId !== channelId) return;
+        // alguém mandou o assistente parar de falar (o botão ou "para de falar"): para para todos
+        if (state === 'stopped') {
+          stopSpeech();
+          return set((st) => ({ callAgentLast: st.callAgentLast ? { ...st.callAgentLast, state: 'stopped', stoppedBy: by, word, at: Date.now() } : null }));
+        }
         // a vez de quem disse a palavra (o assistente ouve só essa pessoa até ela terminar o pedido)
         if (state === 'floor' || state === 'free') return set({ callAgentFloor: state === 'floor' ? { by } : null });
         set({ callAgentLast: { by, state, ask, text, at: Date.now() }, callAgentFloor: null });
@@ -1280,9 +1291,34 @@ export function createConnStore({ key, kind, base, primary = false }) {
         const p = prefs();
         playSpeech(`${baseUrl}/api/agent/voice/speech/${encodeURIComponent(id)}`, { token, volume: p.agentVoiceVolume ?? 1 });
       });
-      rt.on('agent:done', () => primary && ui().setState((st) => ({ agentDone: (st.agentDone || 0) + 1 })));
+      rt.on('agent:done', () => primary && ui().setState((st) => ({ agentDone: (st.agentDone || 0) + 1, agentLive: null })));
+      // a resposta em partes: cada pedaço continua o texto da mesma volta (`at`: onde ele começa)
+      rt.on('agent:delta', ({ round, at, d } = {}) => {
+        if (!primary || typeof d !== 'string') return;
+        ui().setState((st) => {
+          const cur = st.agentLive;
+          if (cur && cur.round === round) {
+            const len = cur.text.length;
+            if (at === len) return { agentLive: { round, text: cur.text + d } };
+            if (at < len) return at + d.length > len ? { agentLive: { round, text: cur.text + d.slice(len - at) } } : {};
+            // faltou um pedaço: o balão busca o texto inteiro
+            return { agentStepTick: (st.agentStepTick || 0) + 1 };
+          }
+          if (at === 0) return { agentLive: { round, text: d } };
+          return { agentStepTick: (st.agentStepTick || 0) + 1 };
+        });
+      });
+      rt.on('agent:step', () => primary && ui().setState((st) => ({ agentStepTick: (st.agentStepTick || 0) + 1 })));
       rt.on('agent:action', (a) => {
         if (primary && a?.type === 'appearance' && a.patch) ui().getState().setAppearance(a.patch);
+        // "ligue para o fulano": só a aba que fez o pedido liga (sem a aba, a que está à vista)
+        if (primary && a?.type === 'call' && a.userId) {
+          if (a.tab ? a.tab !== TAB_ID : document.visibilityState !== 'visible') return;
+          window.dispatchEvent(new CustomEvent('agent-call-started'));
+          get()
+            .callUser(a.userId)
+            .catch((e) => notify(e.message || 'Não deu para ligar.'));
+        }
       });
       rt.on('agent:notice', ({ title, body, from }) => {
         alertSound('message');
@@ -2685,6 +2721,9 @@ export function createConnStore({ key, kind, base, primary = false }) {
     listHidden: () => api.get('/api/me/hidden'),
     hideProfileFrom: (username) => api.post('/api/me/hidden', { username }),
     unhideProfileFrom: (userId) => api.del(`/api/me/hidden/${userId}`),
+    /** Transcrição pelo reconhecimento de voz deste servidor (`components/Transcribe.jsx`). */
+    transcribeStatus: () => api.get('/api/transcribe'),
+    transcribe: (wav) => api.post('/api/transcribe', wav),
     /** Link de um arquivo enviado na conversa (imagens e vídeos não mandam cabeçalho: o token vai na URL). */
     fileUrl: (id, download = false) =>
       `${baseUrl}/api/files/${id}?token=${encodeURIComponent(token || '')}${download ? '&download=1' : ''}`,
@@ -3029,6 +3068,8 @@ export function dropConn(key) {
 export const agentOn = (s) => s.config?.agent === true && Boolean(s.me) && !s.me.guest && s.agentAllowed === true;
 
 export const useStore = createConnStore({ key: 'server', kind: 'server', base: savedServerUrl(), primary: true });
+// o ícone do assistente e o botão de parar sabem quando alguma resposta está tocando
+onSpeechChange((on) => useStore.getState().agentSpeaking !== on && useStore.setState({ agentSpeaking: on }));
 syncConnKeys();
 
 /** App do Windows: traz a janela para a frente (minimizada, na bandeja ou atrás de outra). */

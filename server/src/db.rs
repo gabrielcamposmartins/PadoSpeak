@@ -750,6 +750,14 @@ ALTER TABLE agent_prefs ADD COLUMN tuning TEXT;
 ALTER TABLE agent_jobs ADD COLUMN guild_id TEXT;
 "#,
     ),
+    (
+        35,
+        r#"
+-- As palavras que fazem o assistente da janela parar de falar ("para de falar", "obrigado"…), escolhidas por cada
+-- pessoa (JSON: lista de frases; vazio = as de sempre).
+ALTER TABLE agent_prefs ADD COLUMN stop_words TEXT;
+"#,
+    ),
 ];
 
 impl Db {

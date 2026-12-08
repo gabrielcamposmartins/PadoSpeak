@@ -134,3 +134,140 @@ pub async fn send(registry: &crate::media::registry::Registry, route: &Route, bo
     }
     Ok((v["status"].as_u64().unwrap_or(0) as u16, v["body"].clone()))
 }
+
+/* ------------------------------------------------------------------ resposta em partes (stream) */
+
+/// O nó sabe responder em partes (`llm.stream`; os nós antigos só têm `llm.chat`).
+pub const STREAM_CAP: &str = "llmstream";
+
+fn with_stream(body: &Value) -> Value {
+    let mut req = body.clone();
+    req["stream"] = json!(true);
+    req["stream_options"] = json!({ "include_usage": true });
+    req
+}
+
+fn not_reached(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        "timeout".into()
+    } else {
+        format!("o LLM não respondeu ({e})")
+    }
+}
+
+/// Como `send`, com a resposta em partes: o texto vai para `sink` enquanto é gerado, e o corpo devolvido é o de uma
+/// resposta sem partes (montado no fim). Pelo nó, só quando ele sabe (senão, como `send`).
+pub async fn stream(registry: &crate::media::registry::Registry, route: &Route, body: &Value, sink: &crate::agent_llm::TextSink) -> Result<(u16, Value), String> {
+    use crate::agent_llm::OpenAiStream;
+    use futures_util::{SinkExt, StreamExt};
+    match route {
+        Route::Direct(base) => {
+            let res = http(CHAT_TIMEOUT).post(format!("{base}/v1/chat/completions")).json(&with_stream(body)).send().await.map_err(|e| not_reached(&e))?;
+            let status = res.status().as_u16();
+            if !(200..300).contains(&status) {
+                return Ok((status, res.json::<Value>().await.unwrap_or(Value::Null)));
+            }
+            let mut s = OpenAiStream::default();
+            crate::agent_llm::read_sse(res, |d| {
+                if d.trim() == "[DONE]" {
+                    return false;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(d) {
+                    s.feed(&v, Some(sink));
+                }
+                true
+            })
+            .await
+            .map_err(|f| f.message)?;
+            Ok(finished(s))
+        }
+        Route::Node(node) if registry.has_cap(node, STREAM_CAP) => {
+            let ticket = uuid::Uuid::new_v4().simple().to_string();
+            let wait = registry.expect_stream(&ticket);
+            registry.cmd(node, "llm.stream", json!({ "ticket": ticket }));
+            let ws = match tokio::time::timeout(Duration::from_secs(12), wait).await {
+                Ok(Ok(ws)) => ws,
+                _ => {
+                    registry.forget_stream(&ticket);
+                    return Err("o nó de mídia não abriu o pedido ao LLM".into());
+                }
+            };
+            let (mut tx, mut rx) = ws.split();
+            tx.send(axum::extract::ws::Message::Text(json!({ "body": with_stream(body) }).to_string().into())).await.map_err(|_| "o nó de mídia caiu antes do pedido")?;
+            let mut s = OpenAiStream::default();
+            loop {
+                let m = tokio::time::timeout(CHAT_TIMEOUT, rx.next()).await.map_err(|_| "timeout".to_string())?;
+                match m {
+                    Some(Ok(axum::extract::ws::Message::Text(t))) => {
+                        let v: Value = serde_json::from_str(t.as_str()).unwrap_or(Value::Null);
+                        match v["llmstream"].as_str() {
+                            Some("end") => return Ok(finished(s)),
+                            Some("status") => return Ok((v["status"].as_u64().unwrap_or(0) as u16, v["body"].clone())),
+                            Some("error") => return Err(v["error"].as_str().unwrap_or("o LLM não respondeu").to_string()),
+                            _ => s.feed(&v, Some(sink)),
+                        }
+                    }
+                    Some(Ok(axum::extract::ws::Message::Close(_))) | Some(Err(_)) | None => return Err("o nó de mídia caiu no meio da resposta".into()),
+                    _ => {}
+                }
+            }
+        }
+        Route::Node(_) => send(registry, route, body).await,
+    }
+}
+
+fn finished(s: crate::agent_llm::OpenAiStream) -> (u16, Value) {
+    match s.finish() {
+        Ok(v) => (200, v),
+        Err(e) => (502, json!({ "error": { "message": e } })),
+    }
+}
+
+/// No nó: recebe o pedido pela conexão do bilhete, pede ao LLM desta máquina em partes e repassa cada pedaço (o JSON
+/// de cada `data:`) pela mesma conexão; no fim, `{"llmstream":"end"}`.
+pub async fn node_stream(main_ws: &str, ticket: &str, base: &str) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as TMsg;
+    let url = format!("{main_ws}/api/media/stream/{ticket}");
+    let Ok(Ok((up, _))) = tokio::time::timeout(Duration::from_secs(15), crate::media::control::ws_connect(url.as_str())).await else { return };
+    let (mut tx, mut rx) = up.split();
+    let body = loop {
+        match tokio::time::timeout(Duration::from_secs(15), rx.next()).await {
+            Ok(Some(Ok(TMsg::Text(t)))) => break serde_json::from_str::<Value>(t.as_str()).unwrap_or(Value::Null)["body"].clone(),
+            Ok(Some(Ok(_))) => continue,
+            _ => return,
+        }
+    };
+    let control = |v: Value| TMsg::Text(v.to_string().into());
+    let res = match http(CHAT_TIMEOUT).post(format!("{base}/v1/chat/completions")).json(&body).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = tx.send(control(json!({ "llmstream": "error", "error": not_reached(&e) }))).await;
+            return;
+        }
+    };
+    let status = res.status().as_u16();
+    if !(200..300).contains(&status) {
+        let body = res.json::<Value>().await.unwrap_or(Value::Null);
+        let _ = tx.send(control(json!({ "llmstream": "status", "status": status, "body": body }))).await;
+        return;
+    }
+    let mut stream = res.bytes_stream();
+    let mut sse = crate::agent_llm::SseParser::default();
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            let _ = tx.send(control(json!({ "llmstream": "error", "error": "a resposta do LLM parou no meio" }))).await;
+            return;
+        };
+        for d in sse.push(&chunk) {
+            if d.trim() == "[DONE]" {
+                continue;
+            }
+            if tx.send(TMsg::Text(d.into())).await.is_err() {
+                return;
+            }
+        }
+    }
+    let _ = tx.send(control(json!({ "llmstream": "end" }))).await;
+    let _ = tx.close().await;
+}

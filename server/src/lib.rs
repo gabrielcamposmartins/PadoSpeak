@@ -41,6 +41,7 @@ pub mod push;
 pub mod ratelimit;
 pub mod roles;
 pub mod tls;
+pub mod transcribe;
 pub mod turn;
 pub mod voice_agent;
 pub mod voice_models;

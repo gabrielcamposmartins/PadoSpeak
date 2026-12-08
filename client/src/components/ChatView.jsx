@@ -29,6 +29,7 @@ import { FileView, UploadList, parseFile, parseVoice, isBlockedFile, VoiceNote, 
 import { StickerPicker, MessageSticker, parseSticker } from './Stickers.jsx';
 import FormatTools from './FormatTools.jsx';
 import RichInput from './RichInput.jsx';
+import { DictateButton } from './Transcribe.jsx';
 import { AttachTray, oversized, CAPTION_MAX, CameraCapture, VoiceRecorder, requestMic, fromPhoneCamera } from './Compose.jsx';
 import AttachSheet from './AttachSheet.jsx';
 import { PollView } from './Polls.jsx';
@@ -517,6 +518,7 @@ function MessageRow({ m, head, canEdit: canEditText, canDelete, canPin, onReply,
             {isTouch ? (
               // Celular: não há Esc, e o Enter do teclado pode ser a quebra de linha.
               <div className="edit-actions">
+                <DictateButton className="gloss compose-ico" onText={(t) => setDraft((cur) => (cur.trim() ? `${cur.replace(/\s+$/, '')} ${t}` : t))} />
                 <button type="button" className="btn secondary" onClick={() => setEditing(false)}>
                   Cancelar
                 </button>
@@ -525,7 +527,10 @@ function MessageRow({ m, head, canEdit: canEditText, canDelete, canPin, onReply,
                 </button>
               </div>
             ) : (
-              <small>Esc para cancelar · Enter para salvar</small>
+              <div className="edit-hint">
+                <DictateButton className="gloss compose-ico" onText={(t) => setDraft((cur) => (cur.trim() ? `${cur.replace(/\s+$/, '')} ${t}` : t))} />
+                <small>Esc para cancelar · Enter para salvar</small>
+              </div>
             )}
           </div>
         ) : (
@@ -1387,6 +1392,12 @@ export default function ChatView({ channel, variant = 'channel' }) {
       >
         <Camera size={17} className="ico-blue" />
       </button>
+      <DictateButton
+        onText={(t) => {
+          setText((cur) => (cur.trim() ? `${cur.replace(/\s+$/, '')} ${t}` : t));
+          requestAnimationFrame(() => inputRef.current?.focus?.());
+        }}
+      />
       {!(phone && hasDraft) && (
         <button
           type="button"

@@ -30,12 +30,12 @@ import {
   RefreshCw,
   Gamepad2,
   WifiOff,
-  Sparkles,
   Tags,
   ListFilter,
   Check,
 } from 'lucide-react';
 import { useStore, primaryConn, setStatusEverywhere, connRegistry, usePerms, openMyProfile, agentOn } from '../store.js';
+import AgentIcon, { useAgentActivity } from './AgentIcon.jsx';
 import { isDesktop, DOWNLOAD_URL } from '../lib/env.js';
 import { useUpdate, installAvailable } from '../lib/update.js';
 import { offerWindowsApp } from './AuthPage.jsx';
@@ -331,6 +331,7 @@ export function GuildRail() {
   const agent = agentModule && (agentHere || railPhone);
   const agentKey = useStore((s) => hotkeysOf(s.prefs).agent);
   const agentOpen = useStore((s) => s.agentOpen);
+  const agentAct = useAgentActivity();
   return (
     <nav className="guild-rail glass" aria-label="Servidores">
       <div className={`gel-slot${current == null ? ' active' : ''}`}>
@@ -394,14 +395,14 @@ export function GuildRail() {
       {agent && (
         <div className={`gel-slot${agentOpen ? ' active' : ''}`}>
           <button
-            className="gel guild guild-icon agent-gel"
-            title={`Assistente: peça o que precisar sobre o que está na tela${agentKey ? ` (${formatHotkey(agentKey)})` : ''}`}
+            className={`gel guild guild-icon agent-gel${agentAct ? ` ${agentAct}` : ''}`}
+            title={agentAct === 'thinking' ? 'Assistente: pensando…' : agentAct === 'speaking' ? 'Assistente: respondendo' : `Assistente: peça o que precisar sobre o que está na tela${agentKey ? ` (${formatHotkey(agentKey)})` : ''}`}
             aria-label="Assistente"
             aria-expanded={agentOpen}
             data-agent-toggle=""
             onClick={() => useStore.getState().toggleAgent()}
           >
-            <Sparkles size={22} />
+            <AgentIcon size={22} />
           </button>
         </div>
       )}

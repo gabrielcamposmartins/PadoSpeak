@@ -21,7 +21,7 @@ use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,8 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/agent/voice/guilds/{id}/heard", get(heard_get))
         .route("/api/agent/voice/guilds/{id}/log/{entry}", axum::routing::delete(log_remove))
         .route("/api/agent/voice/channels/{id}/pause", axum::routing::put(channel_pause))
+        .route("/api/agent/voice/channels/{id}/stop-speech", post(channel_stop_speech))
+        .route("/api/agent/voice/health", get(health_get))
         .route("/api/admin/agent/voice", get(admin_get).put(admin_put))
 }
 
@@ -86,6 +88,65 @@ pub struct GuildVoice {
     pub music_voice: bool,
     /// As palavras que pedem uma música, cada uma com o idioma da busca ("toque" em português, "play" em inglês).
     pub music_words: Vec<MusicWord>,
+    /// As frases que, faladas enquanto o assistente responde, fazem ele parar de falar ("para de falar", "obrigado"…).
+    pub stop_words: Vec<String>,
+}
+
+/// As frases de parar a fala de sempre (sem acento: a comparação ignora acentos e pontuação).
+pub const DEFAULT_STOP_WORDS: [&str; 7] = ["para de falar", "parar de falar", "cala a boca", "obrigado", "ta bom", "ok", "beleza"];
+
+pub fn default_stop_words() -> Vec<String> {
+    DEFAULT_STOP_WORDS.iter().map(|w| w.to_string()).collect()
+}
+
+/// Uma lista de frases de parar a fala, limpa: sem acento nem pontuação, sem repetidas, até 20 frases de até 5 palavras.
+pub fn clean_stop_words(list: &[String]) -> Result<Vec<String>, ApiError> {
+    let bad = |m: String| ApiError::new(StatusCode::BAD_REQUEST, m);
+    let mut keep: Vec<String> = Vec::new();
+    for w in list {
+        let n = normalize(w);
+        if n.is_empty() {
+            continue;
+        }
+        if n.chars().count() > 40 || n.split(' ').count() > 5 {
+            return Err(bad(format!("“{}”: use até 5 palavras", w.trim())));
+        }
+        if !keep.contains(&n) {
+            keep.push(n);
+        }
+    }
+    if keep.len() > 20 {
+        return Err(bad("No máximo 20 frases para parar a fala".into()));
+    }
+    Ok(keep)
+}
+
+/// A frase de parar que a fala é: a frase inteira ou com até duas palavras a mais ("ok, obrigado"), com ou sem a
+/// palavra de ativação na frente. Uma fala de mais de uma palavra que é um pedaço do que o assistente está dizendo (o
+/// eco da caixa de som voltando pelo microfone) não conta.
+pub fn stop_hit(text: &str, words: &[String], wake: &str, spoken: &str) -> Option<String> {
+    let heard = match after_wake(text, wake) {
+        Some(rest) if !rest.is_empty() => normalize(&rest),
+        _ => normalize(text),
+    };
+    let h: Vec<&str> = heard.split(' ').filter(|w| !w.is_empty()).collect();
+    if h.is_empty() {
+        return None;
+    }
+    if h.len() > 1 && !spoken.is_empty() && format!(" {} ", normalize(spoken)).contains(&format!(" {heard} ")) {
+        return None;
+    }
+    for w in words {
+        let n = normalize(w);
+        let t: Vec<&str> = n.split(' ').filter(|x| !x.is_empty()).collect();
+        if t.is_empty() || h.len() > t.len() + 2 {
+            continue;
+        }
+        if h.windows(t.len()).any(|win| win == t.as_slice()) {
+            return Some(n.clone());
+        }
+    }
+    None
 }
 
 /// Uma palavra que pede música por voz e o idioma da busca (`pt` ou `en`).
@@ -245,6 +306,7 @@ impl Default for GuildVoice {
             triggers: Vec::new(),
             music_voice: true,
             music_words: default_music_words(),
+            stop_words: default_stop_words(),
         }
     }
 }
@@ -643,18 +705,57 @@ async fn speech(State(app): AppState, AuthUser(me, _): AuthUser, Path(id): Path<
 
 /// Até quando o assistente está falando em cada chamada: o que o ASR ouvir nesse tempo pode ser a própria voz dele
 /// saindo da caixa de som de alguém, então não ativa nada.
-static SPEAKING: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
+/// Guarda também o id da fala e o texto (para não confundir o eco com um "para de falar").
+static SPEAKING: Mutex<Option<HashMap<String, (i64, String, String)>>> = Mutex::new(None);
 
-fn set_speaking(channel: &str, until: i64) {
+fn set_speaking(channel: &str, until: i64, id: &str, text: &str) {
     let mut m = SPEAKING.lock().unwrap();
     let m = m.get_or_insert_with(HashMap::new);
     let now = crate::now_ms();
-    m.retain(|_, t| *t > now);
-    m.insert(channel.to_string(), until);
+    m.retain(|_, t| t.0 > now);
+    m.insert(channel.to_string(), (until, id.to_string(), text.to_string()));
+}
+
+/// A fala terminou de ser gerada: o tempo certo dela (se ninguém mandou parar no meio).
+fn extend_speaking(channel: &str, id: &str, until: i64) {
+    if let Some(e) = SPEAKING.lock().unwrap().as_mut().and_then(|m| m.get_mut(channel)).filter(|e| e.1 == id) {
+        e.0 = until;
+    }
 }
 
 fn is_speaking(channel: &str) -> bool {
-    SPEAKING.lock().unwrap().as_ref().and_then(|m| m.get(channel).copied()).is_some_and(|t| t > crate::now_ms())
+    SPEAKING.lock().unwrap().as_ref().and_then(|m| m.get(channel).map(|e| e.0)).is_some_and(|t| t > crate::now_ms())
+}
+
+/// O que o assistente está falando agora na chamada.
+fn speaking_text(channel: &str) -> String {
+    SPEAKING.lock().unwrap().as_ref().and_then(|m| m.get(channel)).filter(|e| e.0 > crate::now_ms()).map(|e| e.2.clone()).unwrap_or_default()
+}
+
+/// Para a fala do assistente na chamada, para todos (o botão de parar ou um "para de falar" de quem está nela).
+fn stop_call_speech(app: &App, channel: &str, by: &User, word: Option<&str>) -> bool {
+    let was = SPEAKING.lock().unwrap().as_mut().and_then(|m| m.remove(channel)).is_some_and(|e| e.0 > crate::now_ms());
+    if was {
+        app.hub.to_users(&app.hub.voice_user_ids(channel), "agent:voice-call", json!({ "state": "stopped", "channelId": channel, "by": public(by), "word": word }));
+    }
+    was
+}
+
+/// `POST /api/agent/voice/channels/{id}/stop-speech`: o botão de parar a fala, para quem está na chamada.
+async fn channel_stop_speech(State(app): AppState, AuthUser(me, _): AuthUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let Some((ch, guild)) = app.hub.voice_of_user(&me.id) else { return Err(ApiError::new(StatusCode::FORBIDDEN, "Entre na chamada para parar o assistente")) };
+    if ch != id {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "Entre na chamada para parar o assistente"));
+    }
+    if !guild.is_empty() && guild_settings(&app, &guild).await.blocks(&me.id) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "Você não fala com o assistente neste servidor"));
+    }
+    Ok(Json(json!({ "stopped": stop_call_speech(&app, &id, &me, None) })))
+}
+
+/// `GET /api/agent/voice/health`: o que está fora do ar no servidor de modelos (LLM, ASR, TTS).
+async fn health_get(State(app): AppState, AuthUser(me, _): AuthUser) -> Json<Value> {
+    Json(agent::models_health(&app, &me).await)
 }
 
 /* ------------------------------------------------------------------ rotas de ajuste */
@@ -756,6 +857,8 @@ async fn guild_view(app: &App, guild_id: &str, me: &User) -> Value {
         "reserved": g.reserved(),
         "musicVoice": g.music_voice,
         "musicWords": g.music_words,
+        "stopWords": g.stop_words,
+        "stopWordsDefault": default_stop_words(),
         "blockedMe": g.blocks(&me.id),
         "keeper": ready.as_ref().ok().map(|(k, _)| crate::models::plain_text(&k.display_name)),
         "available": voice_models::route(app).is_some(),
@@ -789,6 +892,8 @@ struct GuildBody {
     music_voice: Option<bool>,
     /// A lista de palavras de música inteira.
     music_words: Option<Vec<MusicWord>>,
+    /// As frases de parar a fala (a lista inteira; vazia = as de sempre).
+    stop_words: Option<Vec<String>>,
 }
 
 /// `PUT /api/agent/voice/guilds/{id}`: só administradores do servidor.
@@ -845,6 +950,9 @@ async fn guild_put(State(app): AppState, AuthUser(me, _): AuthUser, Path(id): Pa
             keep.push(MusicWord { word, lang: if m.lang == "en" { "en".into() } else { "pt".into() } });
         }
         g.music_words = keep;
+    }
+    if let Some(list) = &body.stop_words {
+        g.stop_words = if list.is_empty() { default_stop_words() } else { clean_stop_words(list)? };
     }
     if let Some(on) = body.filter {
         g.filter = on;
@@ -1406,8 +1514,8 @@ async fn speak_to_call(app: &Arc<App>, user: &User, channel: &str, ask: &str, te
     match voice_models::speak(app, text, &speaker).await {
         Ok(rx) => {
             let started = crate::now_ms();
-            set_speaking(channel, started + 60_000);
             let (id, mut progress, sp) = keep_speech(&user.id, Some(channel), rx);
+            set_speaking(channel, started + 60_000, &id, text);
             to_call(json!({ "state": "speak", "id": id, "ask": ask, "text": text, "failed": false }));
             while !progress.borrow_and_update().1 {
                 if progress.changed().await.is_err() {
@@ -1415,7 +1523,7 @@ async fn speak_to_call(app: &Arc<App>, user: &User, channel: &str, ask: &str, te
                 }
             }
             let ms = (sp.bytes() as i64) * 1000 / (2 * voice_models::TTS_RATE as i64);
-            set_speaking(channel, started + ms + 1500);
+            extend_speaking(channel, &id, started + ms + 1500);
         }
         Err(e) => {
             eprintln!("músicas por voz: não deu para gerar a voz: {e}");
@@ -1716,6 +1824,14 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
         ctx.page = "voice".into();
     }
     let mut armed_until = 0i64;
+    // na janela: o app avisa quando a resposta está tocando (`speaking`); aí a voz só vale para as frases de parar
+    let mut stop_words = match &mode {
+        Mode::Window => agent::stop_words_pref(&app, &user.id).await,
+        Mode::Call { .. } => Vec::new(),
+    };
+    let mut win_speaking = false;
+    let mut win_spoken = String::new();
+    let mut spoke_until = 0i64;
     let mut check = tokio::time::interval(Duration::from_secs(5));
     check.tick().await;
     // na chamada: a voz desta pessoa não vai ao assistente enquanto ele está pausado para todos, outra pessoa tem a vez
@@ -1748,6 +1864,13 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
                             }
                         }
                         Some("flush") => { let _ = asr.tx.try_send(AsrIn::Text(r#"{"type":"flush"}"#.into())); }
+                        Some("speaking") => {
+                            let on = v["on"] == true;
+                            if win_speaking && !on {
+                                spoke_until = crate::now_ms() + 2500;
+                            }
+                            win_speaking = on;
+                        }
                         _ => {}
                     }
                 }
@@ -1781,8 +1904,33 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
                         let _ = send_json(&mut sink, json!({ "type": "live", "text": t })).await;
                     }
                 }
-                // enquanto o assistente fala na chamada, nada conta (a voz dele volta pelos microfones)
-                if ch.is_some_and(is_speaking) {
+                // na janela, com a resposta tocando: só as frases de parar contam (e um "obrigado" logo depois não vira pedido)
+                if ch.is_none() && (win_speaking || spoke_until > crate::now_ms()) {
+                    if ev["type"] == "final" {
+                        let text = ev["text"].as_str().unwrap_or_default();
+                        if let Some(w) = stop_hit(text, &stop_words, &word, &win_spoken) {
+                            if win_speaking {
+                                win_speaking = false;
+                                spoke_until = crate::now_ms() + 2500;
+                                let _ = send_json(&mut sink, json!({ "type": "stop", "word": w })).await;
+                            }
+                            continue;
+                        }
+                    }
+                    if win_speaking {
+                        continue;
+                    }
+                }
+                // enquanto o assistente fala na chamada, nada conta (a voz dele volta pelos microfones), menos as
+                // frases de parar a fala
+                if let Some(c) = ch.filter(|c| is_speaking(c)) {
+                    if let (Some(t), false) = (&heard_text, settings.blocks(&user.id)) {
+                        if let Some(w) = stop_hit(t, &settings.stop_words, &word, &speaking_text(c)) {
+                            stop_call_speech(&app, c, &user, Some(&w));
+                            note(vec![act("stop", Some(w))]);
+                            continue;
+                        }
+                    }
                     note(vec![act("ignored", Some("o assistente estava falando".into()))]);
                     continue;
                 }
@@ -1885,6 +2033,10 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
                             (Some(_), None) if armed_until > now => Some(text.clone()),
                             (Some(_), None) => None,
                         };
+                        // na janela, com um pedido ainda em andamento: uma frase de parar não vira outro pedido
+                        if ch.is_none() && command.is_some() && busy.load(Ordering::SeqCst) && stop_hit(&text, &stop_words, &word, "").is_some() {
+                            continue;
+                        }
                         let _ = send_json(&mut sink, json!({ "type": "final", "text": text, "command": command.is_some() })).await;
                         match &command {
                             Some(cmd) => match settings.banned_in(cmd) {
@@ -1924,6 +2076,9 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
             }
             out = out_rx.recv() => {
                 if let Some(v) = out {
+                    if v["type"] == "speak" {
+                        win_spoken = v["text"].as_str().unwrap_or_default().to_string();
+                    }
                     if !send_json(&mut sink, v).await { break }
                 }
             }
@@ -1941,7 +2096,10 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
                         }
                         None => false,
                     },
-                    Mode::Window => agent::has_access_for(&app, &user).await,
+                    Mode::Window => {
+                        stop_words = agent::stop_words_pref(&app, &user.id).await;
+                        agent::has_access_for(&app, &user).await
+                    }
                 };
                 if !ok {
                     let _ = send_json(&mut sink, json!({ "type": "closed" })).await;
@@ -2020,10 +2178,10 @@ impl Job {
         match voice_models::speak(&self.app, &say, &speaker).await {
             Ok(rx) => {
                 let started = crate::now_ms();
-                if let Some(ch) = &channel {
-                    set_speaking(ch, started + 60_000);
-                }
                 let (id, mut progress, sp) = keep_speech(&self.user.id, channel.as_deref(), rx);
+                if let Some(ch) = &channel {
+                    set_speaking(ch, started + 60_000, &id, &say);
+                }
                 let _ = self.out.send(json!({ "type": "speak", "id": id, "text": say, "call": channel.is_some(), "failed": failed }));
                 self.to_call(json!({ "state": "speak", "id": id, "ask": command, "text": say, "failed": failed }));
                 // terminou de gerar: a duração dá até quando a voz está tocando (o eco da caixa de som não ativa nada)
@@ -2034,7 +2192,7 @@ impl Job {
                 }
                 if let Some(ch) = &channel {
                     let ms = (sp.bytes() as i64) * 1000 / (2 * voice_models::TTS_RATE as i64);
-                    set_speaking(ch, started + ms + 1500);
+                    extend_speaking(ch, &id, started + ms + 1500);
                 }
             }
             Err(e) => {
@@ -2050,6 +2208,20 @@ impl Job {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frases_de_parar_a_fala() {
+        let w = default_stop_words();
+        assert_eq!(stop_hit("Para de falar!", &w, "assistente", "").as_deref(), Some("para de falar"));
+        assert_eq!(stop_hit("Tá bom, valeu", &w, "assistente", "").as_deref(), Some("ta bom"));
+        assert_eq!(stop_hit("Assistente, cala a boca", &w, "assistente", "").as_deref(), Some("cala a boca"));
+        assert_eq!(stop_hit("ok", &w, "assistente", "Ok, coloquei a música.").as_deref(), Some("ok"), "só a frase conta mesmo se o assistente disse");
+        assert!(stop_hit("ok coloquei", &w, "assistente", "Ok, coloquei a música.").is_none(), "o eco do que ele está dizendo não conta");
+        assert!(stop_hit("ok então me fala que horas são", &w, "assistente", "").is_none(), "um pedido com a frase no meio não para");
+        assert!(stop_hit("bom dia", &w, "assistente", "").is_none());
+        assert_eq!(clean_stop_words(&["  Tá BOM! ".into(), "ta bom".into(), "".into()]).ok(), Some(vec!["ta bom".to_string()]));
+        assert!(clean_stop_words(&["um dois tres quatro cinco seis".into()]).is_err());
+    }
 
     #[test]
     fn filtro_de_palavroes() {

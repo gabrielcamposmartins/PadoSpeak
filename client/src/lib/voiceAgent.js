@@ -106,6 +106,10 @@ export function startListening({ base, token, mode, channelId, stream, context, 
     flush() {
       if (ws?.readyState === 1) ws.send(JSON.stringify({ type: 'flush' }));
     },
+    /** Manda um aviso ao servidor (`{ type: 'speaking', on }`: a resposta está tocando na janela). */
+    send(msg) {
+      if (ws?.readyState === 1) ws.send(JSON.stringify(msg));
+    },
     stop() {
       stopped = true;
       clearTimeout(retry);
@@ -131,6 +135,16 @@ export async function openMic(deviceId) {
 
 let queue = Promise.resolve();
 const current = new Set();
+const watchers = new Set();
+// parar descarta também as falas que esperavam na fila
+let epoch = 0;
+const changed = () => watchers.forEach((f) => f(current.size > 0));
+
+/** Avisa quando o assistente começa ou para de falar (`f(falando)`); devolve a função que para de avisar. */
+export function onSpeechChange(f) {
+  watchers.add(f);
+  return () => watchers.delete(f);
+}
 
 /** Muda o volume do que o assistente está falando agora (o das próximas falas vem de `playSpeech`). */
 export function setSpeechVolume(volume) {
@@ -139,8 +153,10 @@ export function setSpeechVolume(volume) {
 
 /** Para tudo o que o assistente está falando (e a fila). */
 export function stopSpeech() {
-  for (const c of current) c.stop();
+  epoch++;
+  for (const c of [...current]) c.stop();
   current.clear();
+  changed();
 }
 
 /**
@@ -148,8 +164,9 @@ export function stopSpeech() {
  * `onStart`: quando o primeiro som sai.
  */
 export function playSpeech(url, { token, volume = 1, onStart } = {}) {
+  const mine = epoch;
   const run = () =>
-    new Promise((resolve) => {
+    mine !== epoch ? Promise.resolve() : new Promise((resolve) => {
       const ac = soundContext();
       const gain = ac.createGain();
       gain.gain.value = Math.max(0, Math.min(1.5, volume));
@@ -166,6 +183,7 @@ export function playSpeech(url, { token, volume = 1, onStart } = {}) {
         if (finished) return;
         finished = true;
         current.delete(handle);
+        changed();
         setTimeout(() => gain.disconnect(), 200);
         resolve();
       };
@@ -186,6 +204,7 @@ export function playSpeech(url, { token, volume = 1, onStart } = {}) {
         },
       };
       current.add(handle);
+      changed();
       const play = (bytes) => {
         const n = Math.floor(bytes.length / 2);
         if (!n) return;

@@ -50,7 +50,9 @@ pub fn guest_blocked(method: &Method, path: &str) -> bool {
         || (under("/api/agent")
             && !is("/api/agent/access")
             // o assistente do servidor na chamada: as opções dele e a fala das respostas
-            && !(method == Method::GET && (under("/api/agent/voice/guilds/") || under("/api/agent/voice/speech/"))))
+            && !(method == Method::GET && (under("/api/agent/voice/guilds/") || under("/api/agent/voice/speech/") || is("/api/agent/voice/health")))
+            // parar a fala do assistente na chamada
+            && !(method == Method::POST && under("/api/agent/voice/channels/") && path.ends_with("/stop-speech")))
         // a lista de amigos (sempre vazia) a abertura do app busca; pedir e aceitar amizade, não
         || (under("/api/friends") && method != Method::GET)
         || under("/api/lan/")
@@ -331,6 +333,9 @@ mod tests {
         // o assistente do servidor na chamada: ver as opções e ouvir as respostas, sim; mudar as opções, não
         assert!(!guest_blocked(&Method::GET, "/api/agent/voice/guilds/g1"));
         assert!(!guest_blocked(&Method::GET, "/api/agent/voice/speech/abc"));
+        assert!(!guest_blocked(&Method::GET, "/api/agent/voice/health"));
+        assert!(!guest_blocked(&Method::POST, "/api/agent/voice/channels/c1/stop-speech"));
+        assert!(guest_blocked(&Method::PUT, "/api/agent/voice/channels/c1/pause"));
         assert!(guest_blocked(&Method::PUT, "/api/agent/voice/guilds/g1"));
         assert!(guest_blocked(&Method::GET, "/api/agent"));
         let get = Method::GET;

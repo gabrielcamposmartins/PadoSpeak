@@ -159,6 +159,9 @@ struct Shared {
     music_served: std::sync::atomic::AtomicU64,
     /// O ASR e o TTS desta máquina responderam na última conferência (vai no batimento).
     voice_ok: std::sync::atomic::AtomicBool,
+    /// O ASR e o TTS, cada um (o aviso de fora do ar do app diz qual caiu).
+    voice_asr_ok: std::sync::atomic::AtomicBool,
+    voice_tts_ok: std::sync::atomic::AtomicBool,
     /// O modelo que o LLM desta máquina serve, se ele respondeu na última conferência (vai no batimento).
     llm_model: Mutex<Option<(String, u64)>>,
 }
@@ -197,6 +200,8 @@ impl MediaNode {
             pot_served: Default::default(),
             music_served: Default::default(),
             voice_ok: Default::default(),
+            voice_asr_ok: Default::default(),
+            voice_tts_ok: Default::default(),
             llm_model: Mutex::new(None),
         });
         tokio::spawn(shared.clone().forward_events(rx));
@@ -305,6 +310,7 @@ impl Shared {
         }
         if self.cfg.llm {
             caps.push("llm".into());
+            caps.push(crate::local_llm::STREAM_CAP.into());
         }
         let lan: Vec<String> = crate::tls::lan_addresses().iter().filter(|ip| ip.is_ipv4()).map(|ip| ip.to_string()).collect();
         // O `hello` vai com a hora do servidor: o relógio deste computador pode estar errado (sem sincronizar),
@@ -388,6 +394,8 @@ impl Shared {
                         "potServed": self.pot_served.load(Ordering::Relaxed),
                         "musicServed": self.music_served.load(Ordering::Relaxed),
                         "voice": self.voice_ok.load(Ordering::Relaxed),
+                        "voiceAsr": self.voice_asr_ok.load(Ordering::Relaxed),
+                        "voiceTts": self.voice_tts_ok.load(Ordering::Relaxed),
                         "llm": llm_model.is_some(),
                         "llmModel": llm_model.as_ref().map(|m| m.0.clone()).unwrap_or_default(),
                         "llmCtx": llm_model.as_ref().map_or(0, |m| m.1),
@@ -447,6 +455,22 @@ impl Shared {
                     return;
                 }
                 tokio::spawn(async move { crate::voice_models::node_asr(&base, &ticket, &self.cfg.voice_asr).await });
+            }
+            "voice.transcribe" if self.cfg.voice => {
+                let base = control::ws_base(&self.cfg.pairing.url);
+                let ticket = s("ticket");
+                if ticket.is_empty() || ticket.len() > 64 {
+                    return;
+                }
+                tokio::spawn(async move { crate::transcribe::node_transcribe(&base, &ticket, &self.cfg.voice_asr).await });
+            }
+            "llm.stream" if self.cfg.llm => {
+                let base = control::ws_base(&self.cfg.pairing.url);
+                let ticket = s("ticket");
+                if ticket.is_empty() || ticket.len() > 64 {
+                    return;
+                }
+                tokio::spawn(async move { crate::local_llm::node_stream(&base, &ticket, &self.cfg.llm_url).await });
             }
             "voice.tts" if self.cfg.voice => {
                 let base = control::ws_base(&self.cfg.pairing.url);
@@ -540,6 +564,8 @@ impl Shared {
             let v = crate::voice_models::probe(&self.cfg.voice_asr, &self.cfg.voice_tts).await;
             let ok = v["asr"]["ok"] == true && v["tts"]["ok"] == true;
             self.voice_ok.store(ok, Ordering::Relaxed);
+            self.voice_asr_ok.store(v["asr"]["ok"] == true, Ordering::Relaxed);
+            self.voice_tts_ok.store(v["tts"]["ok"] == true, Ordering::Relaxed);
             if was != Some(ok) {
                 if ok {
                     self.logs.info("Nó de mídia: servidor de modelos de voz encontrado (assistente por voz)");

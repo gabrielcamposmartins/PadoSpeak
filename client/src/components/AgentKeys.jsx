@@ -17,6 +17,7 @@ import { isTauri } from '../lib/env.js';
 import Avatar, { UserName } from './Avatar.jsx';
 import { plain } from '../lib/text.js';
 import { useStore } from '../store.js';
+import { StopWordsEditor } from './VoiceAgent.jsx';
 import './agent.css';
 
 const PATHS = {
@@ -336,6 +337,15 @@ export default function AgentKeys({ scope = 'me' }) {
               </small>
             </span>
           </label>
+          <div className="settings-sec">Conversa por voz</div>
+          <StopWordsEditor
+            label="Frases para parar a fala"
+            words={info.stopWords || []}
+            defaults={info.stopWordsDefault || []}
+            busy={busy}
+            onSave={(list) => run(() => api().put(paths.view, { stopWords: list }), 'Frases para parar a fala salvas')}
+            hint="Quando você conversa por voz com o seu assistente e ele está respondendo, falar uma destas frases (sozinha ou com até duas palavras a mais) faz ele parar de falar na hora. Também dá para parar no botão quadrado, na janela do assistente ou no painel do topo."
+          />
           <AgentMcp info={info} busy={busy} run={run} api={api} path={paths.view} />
         </>
       )}

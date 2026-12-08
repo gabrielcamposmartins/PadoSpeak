@@ -7,6 +7,7 @@ import { Download, ArrowDown, FileText, FileArchive, File as FileIcon, X, Extern
 import { startDownload, useDownload, useDownloads, percent } from '../lib/download.js';
 import { FILE_RE, VOICE_RE, NSFW_PREFIX } from '../store.js';
 import { useConn } from './conn.jsx';
+import { useVoiceTranscript } from './Transcribe.jsx';
 
 export const parseFile = (content) => {
   const m = FILE_RE.exec(content || '');
@@ -113,6 +114,8 @@ export function VoiceNote({ voice, src }) {
   const [broken, setBroken] = useState(false);
   const [dur, setDur] = useState(voice.duration);
   const wave = bars(voice.id);
+  // transcrever (só as mensagens enviadas: a prévia da gravação ainda não está no servidor)
+  const tr = useVoiceTranscript(`voz:${voice.id}`, src || fileUrl(voice.id));
   if (broken) return <span className="file-gone">Mensagem de voz indisponível</span>;
   const frac = dur ? Math.min(1, pos / dur) : 0;
   const toggle = () => {
@@ -122,10 +125,12 @@ export function VoiceNote({ voice, src }) {
     else a.pause();
   };
   return (
+    <div className="voice-note-box">
     <div className={`voice-note${playing ? ' playing' : ''}`}>
       <button type="button" className="gloss voice-play" onClick={toggle} aria-label={playing ? 'Pausar' : 'Ouvir mensagem de voz'}>
         {playing ? <Pause size={16} /> : <Play size={16} />}
       </button>
+      {!src && tr.button}
       <div
         className="voice-wave"
         role="slider"
@@ -173,6 +178,8 @@ export function VoiceNote({ voice, src }) {
         onLoadedMetadata={(e) => Number.isFinite(e.currentTarget.duration) && setDur(e.currentTarget.duration * 1000)}
         onError={() => setBroken(true)}
       />
+    </div>
+    {!src && tr.text}
     </div>
   );
 }
@@ -431,6 +438,21 @@ function NsfwGate({ id, kind, children }) {
   );
 }
 
+/** Arquivo de áudio: o player e o "Transcrever" ao lado. */
+function AudioFile({ file, src, card }) {
+  const tr = useVoiceTranscript(`arquivo:${file.id}`, src);
+  return (
+    <div className="file-audio">
+      {card}
+      <div className="file-audio-row">
+        <audio src={src} controls preload="metadata" />
+        {tr.button}
+      </div>
+      {tr.text}
+    </div>
+  );
+}
+
 export function FileView({ file }) {
   const view = <FileContent file={file} />;
   if (!file.nsfw) return view;
@@ -487,13 +509,7 @@ function FileContent({ file }) {
         </span>
       </div>
     );
-  if (kind === 'audio')
-    return (
-      <div className="file-audio">
-        {card(FileIcon)}
-        <audio src={src} controls preload="metadata" />
-      </div>
-    );
+  if (kind === 'audio') return <AudioFile file={file} src={src} card={card(FileIcon)} />;
   if (file.mime === 'text/plain')
     return (
       <div className="file-textbox">

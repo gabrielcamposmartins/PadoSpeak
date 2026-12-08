@@ -192,7 +192,7 @@ pub fn thinking_switch(provider: &str) -> bool {
 
 /// Tokens de um pedaço do pedido, por cima (o JSON com aspas e escapes conta mais que o texto): ~3 caracteres por
 /// token, o que dá folga nos tokenizadores de hoje, em português e em inglês.
-fn tokens(v: &Value) -> usize {
+pub fn tokens(v: &Value) -> usize {
     if v.is_null() {
         return 0;
     }
@@ -313,8 +313,33 @@ fn error_detail(v: &Value) -> String {
     s.unwrap_or_default().chars().take(400).collect()
 }
 
+/// Para onde vão os pedaços do texto da resposta enquanto ela é gerada (o balão do assistente mostra na hora).
+pub type TextSink = tokio::sync::mpsc::UnboundedSender<String>;
+
+/// O que mostrar quando a API respondeu com erro (`status`), com o motivo que ela deu.
+fn fail_status(using: &Resolved, status: u16, detail: String) -> Failure {
+    eprintln!("assistente: a API ({}) respondeu {status}: {detail}", using.provider);
+    let name = name_of(&using.provider);
+    let message = match status {
+        401 | 403 if using.own => format!("{name} recusou a sua chave da API. Troque em Configurações → Assistente."),
+        401 | 403 => "A chave da API do assistente foi recusada. Avise o dono do app.".into(),
+        402 => format!("A conta da chave em {name} está sem saldo."),
+        404 => format!("O modelo {} não existe ou esta chave não tem acesso a ele.", using.model),
+        429 => "O assistente está com muitos pedidos agora. Tente de novo em instantes.".into(),
+        529 | 500..=599 => "O serviço do assistente está instável agora. Tente de novo em instantes.".into(),
+        _ => format!("O assistente não conseguiu responder (erro {status})."),
+    };
+    Failure { status, detail, message }
+}
+
 /// Manda um pedido (no formato da Anthropic) ao provedor e devolve a resposta no formato da Anthropic.
 pub async fn call(http: &reqwest::Client, using: &Resolved, body: &Value) -> Result<Value, Failure> {
+    call_streaming(http, using, body, None).await
+}
+
+/// Como `call`; com `sink`, a resposta vem em partes (stream) e o texto vai para `sink` enquanto é gerado. A resposta
+/// devolvida é a mesma (montada no fim). Um provedor que recusa o pedido em partes recebe o pedido inteiro de novo.
+pub async fn call_streaming(http: &reqwest::Client, using: &Resolved, body: &Value, sink: Option<&TextSink>) -> Result<Value, Failure> {
     let kind = using.kind();
     // o contexto: a conversa antiga sai para o pedido caber (no automático, só onde o limite é conhecido)
     let (budget, by_server) = using.budget();
@@ -344,7 +369,11 @@ pub async fn call(http: &reqwest::Client, using: &Resolved, body: &Value) -> Res
     if let Some(via) = &using.local {
         let mut req = to_openai(body, LOCAL);
         tune_openai(&mut req, using);
-        let (status, v) = crate::local_llm::send(&via.registry, &via.route, &req).await.map_err(|e| {
+        let got = match sink {
+            Some(s) => crate::local_llm::stream(&via.registry, &via.route, &req, s).await,
+            None => crate::local_llm::send(&via.registry, &via.route, &req).await,
+        };
+        let (status, v) = got.map_err(|e| {
             eprintln!("assistente: o LLM do servidor de modelos não respondeu: {e}");
             Failure::plain(if e == "timeout" { "O servidor de modelos demorou demais para responder." } else { "O servidor de modelos não respondeu agora. Tente de novo." })
         })?;
@@ -363,11 +392,24 @@ pub async fn call(http: &reqwest::Client, using: &Resolved, body: &Value) -> Res
         };
         return Err(Failure { status, detail, message });
     }
+    match provider_request(http, using, body, sink).await {
+        // o provedor não aceita a resposta em partes (ou o `stream_options`): vai inteiro
+        Err(f) if sink.is_some() && matches!(f.status, 400 | 422) && f.detail.to_lowercase().contains("stream") => provider_request(http, using, body, None).await,
+        r => r,
+    }
+}
+
+async fn provider_request(http: &reqwest::Client, using: &Resolved, body: &Value, sink: Option<&TextSink>) -> Result<Value, Failure> {
+    let kind = using.kind();
+    let stream = sink.is_some();
     let req = match kind {
         Kind::Anthropic => {
             let mut body = body.clone();
             if let Some(m) = body.get_mut("messages").and_then(Value::as_array_mut) {
                 *m = for_anthropic(m);
+            }
+            if stream {
+                body["stream"] = json!(true);
             }
             http.post(format!("{}/v1/messages", using.base))
                 .header("x-api-key", &using.key)
@@ -379,6 +421,13 @@ pub async fn call(http: &reqwest::Client, using: &Resolved, body: &Value) -> Res
         Kind::OpenAi => {
             let mut req = to_openai(body, &using.provider);
             tune_openai(&mut req, using);
+            if stream {
+                req["stream"] = json!(true);
+                // o gasto vem no último pedaço (a Mistral manda sem pedir e recusa campos que não conhece)
+                if using.provider != "mistral" {
+                    req["stream_options"] = json!({ "include_usage": true });
+                }
+            }
             http.post(format!("{}/chat/completions", using.base)).bearer_auth(&using.key).header("content-type", "application/json").body(req.to_string())
         }
     };
@@ -387,6 +436,36 @@ pub async fn call(http: &reqwest::Client, using: &Resolved, body: &Value) -> Res
         .await
         .map_err(|e| Failure::plain(if e.is_timeout() { "O assistente demorou demais para responder." } else { "Não deu para falar com o assistente agora. Tente de novo." }))?;
     let status = res.status();
+    if status.is_success() && stream {
+        return match kind {
+            Kind::Anthropic => {
+                let mut s = AnthropicStream::default();
+                read_sse(res, |d| {
+                    if let Ok(v) = serde_json::from_str::<Value>(d) {
+                        s.feed(&v, sink);
+                    }
+                    true
+                })
+                .await?;
+                s.finish().map_err(|(st, detail)| fail_status(using, st, detail))
+            }
+            Kind::OpenAi => {
+                let mut s = OpenAiStream::default();
+                read_sse(res, |d| {
+                    if d.trim() == "[DONE]" {
+                        return false;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(d) {
+                        s.feed(&v, sink);
+                    }
+                    true
+                })
+                .await?;
+                let v = s.finish().map_err(|detail| fail_status(using, 500, detail))?;
+                Ok(from_openai(&v, &using.provider))
+            }
+        };
+    }
     let bytes = res.bytes().await.map_err(|_| Failure::plain("A resposta do assistente chegou incompleta."))?;
     let v: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     if status.is_success() {
@@ -399,19 +478,303 @@ pub async fn call(http: &reqwest::Client, using: &Resolved, body: &Value) -> Res
             }
         };
     }
-    let detail = error_detail(&v);
-    eprintln!("assistente: a API ({}) respondeu {status}: {detail}", using.provider);
-    let name = name_of(&using.provider);
-    let message = match status.as_u16() {
-        401 | 403 if using.own => format!("{name} recusou a sua chave da API. Troque em Configurações → Assistente."),
-        401 | 403 => "A chave da API do assistente foi recusada. Avise o dono do app.".into(),
-        402 => format!("A conta da chave em {name} está sem saldo."),
-        404 => format!("O modelo {} não existe ou esta chave não tem acesso a ele.", using.model),
-        429 => "O assistente está com muitos pedidos agora. Tente de novo em instantes.".into(),
-        529 | 500..=599 => "O serviço do assistente está instável agora. Tente de novo em instantes.".into(),
-        _ => format!("O assistente não conseguiu responder (erro {status})."),
-    };
-    Err(Failure { status: status.as_u16(), detail, message })
+    Err(fail_status(using, status.as_u16(), error_detail(&v)))
+}
+
+// ---------- Respostas em partes (stream) ----------
+
+/// Separa um corpo SSE em eventos: devolve o `data` de cada evento completo (as linhas `data:` juntas).
+#[derive(Default)]
+pub struct SseParser {
+    buf: Vec<u8>,
+    data: String,
+}
+
+impl SseParser {
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        let mut start = 0;
+        while let Some(pos) = self.buf[start..].iter().position(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(&self.buf[start..start + pos]).trim_end_matches('\r').to_string();
+            start += pos + 1;
+            if line.is_empty() {
+                if !self.data.is_empty() {
+                    out.push(std::mem::take(&mut self.data));
+                }
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                if !self.data.is_empty() {
+                    self.data.push('\n');
+                }
+                self.data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+            }
+        }
+        self.buf.drain(..start);
+        out
+    }
+
+    /// O que sobrou quando o corpo acabou (um último evento sem a linha em branco).
+    pub fn end(&mut self) -> Option<String> {
+        let rest = String::from_utf8_lossy(&self.buf).trim().to_string();
+        if let Some(d) = rest.strip_prefix("data:") {
+            if !self.data.is_empty() {
+                self.data.push('\n');
+            }
+            self.data.push_str(d.trim_start());
+        }
+        self.buf.clear();
+        (!self.data.is_empty()).then(|| std::mem::take(&mut self.data))
+    }
+}
+
+/// Lê um corpo SSE e entrega o `data` de cada evento a `on` (que devolve `false` para parar).
+pub async fn read_sse(res: reqwest::Response, mut on: impl FnMut(&str) -> bool) -> Result<(), Failure> {
+    use futures_util::StreamExt;
+    let mut stream = res.bytes_stream();
+    let mut sse = SseParser::default();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| Failure::plain(if e.is_timeout() { "O assistente demorou demais para responder." } else { "A resposta do assistente chegou incompleta." }))?;
+        for d in sse.push(&chunk) {
+            if !on(&d) {
+                return Ok(());
+            }
+        }
+    }
+    if let Some(d) = sse.end() {
+        on(&d);
+    }
+    Ok(())
+}
+
+/// Monta a resposta da Anthropic a partir dos eventos (`message_start`, `content_block_*`, `message_delta`), mandando
+/// o texto para `sink` conforme chega.
+#[derive(Default)]
+pub struct AnthropicStream {
+    message: Value,
+    blocks: Vec<Value>,
+    json: Vec<String>,
+    stop: Option<String>,
+    usage: Map<String, Value>,
+    error: Option<(u16, String)>,
+}
+
+impl AnthropicStream {
+    pub fn feed(&mut self, ev: &Value, sink: Option<&TextSink>) {
+        let i = ev["index"].as_u64().unwrap_or(0) as usize;
+        if ev["type"].as_str().is_some_and(|t| t.starts_with("content_block")) {
+            while self.blocks.len() <= i {
+                self.blocks.push(Value::Null);
+                self.json.push(String::new());
+            }
+        }
+        match ev["type"].as_str().unwrap_or_default() {
+            "message_start" => {
+                self.message = ev["message"].clone();
+                if let Some(u) = ev["message"]["usage"].as_object() {
+                    self.usage.extend(u.clone());
+                }
+            }
+            "content_block_start" => self.blocks[i] = ev["content_block"].clone(),
+            "content_block_delta" => {
+                let d = &ev["delta"];
+                let b = &mut self.blocks[i];
+                let add = |b: &mut Value, key: &str, more: &str| {
+                    let cur = b[key].as_str().unwrap_or_default().to_string();
+                    b[key] = json!(cur + more);
+                };
+                match d["type"].as_str().unwrap_or_default() {
+                    "text_delta" => {
+                        let t = d["text"].as_str().unwrap_or_default();
+                        add(b, "text", t);
+                        if let (Some(s), false) = (sink, t.is_empty()) {
+                            let _ = s.send(t.to_string());
+                        }
+                    }
+                    "input_json_delta" => self.json[i].push_str(d["partial_json"].as_str().unwrap_or_default()),
+                    "thinking_delta" => add(b, "thinking", d["thinking"].as_str().unwrap_or_default()),
+                    "signature_delta" => b["signature"] = d["signature"].clone(),
+                    "citations_delta" => {
+                        if !b["citations"].is_array() {
+                            b["citations"] = json!([]);
+                        }
+                        if let Some(list) = b["citations"].as_array_mut() {
+                            list.push(d["citation"].clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let raw = std::mem::take(&mut self.json[i]);
+                if !raw.trim().is_empty() {
+                    self.blocks[i]["input"] = serde_json::from_str::<Value>(&raw).ok().filter(Value::is_object).unwrap_or_else(|| json!({}));
+                }
+            }
+            "message_delta" => {
+                if let Some(s) = ev["delta"]["stop_reason"].as_str() {
+                    self.stop = Some(s.to_string());
+                }
+                if let Some(u) = ev["usage"].as_object() {
+                    for (k, v) in u {
+                        if !v.is_null() {
+                            self.usage.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            }
+            "error" => {
+                let e = &ev["error"];
+                let status = match e["type"].as_str().unwrap_or_default() {
+                    "overloaded_error" => 529,
+                    "rate_limit_error" => 429,
+                    "invalid_request_error" => 400,
+                    "authentication_error" => 401,
+                    "permission_error" => 403,
+                    "not_found_error" => 404,
+                    _ => 500,
+                };
+                self.error = Some((status, e["message"].as_str().unwrap_or_default().chars().take(400).collect()));
+            }
+            _ => {}
+        }
+    }
+
+    /// A resposta inteira, ou (código, motivo) se a API avisou de um erro no meio ou a resposta parou antes do fim.
+    pub fn finish(self) -> Result<Value, (u16, String)> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let Some(stop) = self.stop else { return Err((502, "a resposta parou antes do fim".into())) };
+        let mut v = json!({
+            "content": self.blocks.into_iter().filter(|b| !b.is_null()).collect::<Vec<_>>(),
+            "stop_reason": stop,
+            "usage": Value::Object(self.usage),
+        });
+        if let Some(m) = self.message["model"].as_str() {
+            v["model"] = json!(m);
+        }
+        Ok(v)
+    }
+}
+
+/// Monta a resposta no formato da OpenAI (sem partes) a partir dos pedaços (`choices[0].delta`), mandando o texto
+/// para `sink` conforme chega (sem o raciocínio que alguns modelos escrevem entre `<think>` e `</think>`).
+#[derive(Default)]
+pub struct OpenAiStream {
+    content: String,
+    reasoning: String,
+    /// (id, nome, argumentos, extra_content)
+    calls: Vec<(String, String, String, Value)>,
+    finish: Option<String>,
+    usage: Value,
+    shown: usize,
+    error: Option<String>,
+}
+
+/// A parte do texto que já dá para mostrar: sem o `<think>…</think>` do começo (`None`: ainda dentro dele).
+fn shown_part(raw: &str) -> Option<&str> {
+    let t = raw.trim_start();
+    if t.is_empty() {
+        return Some("");
+    }
+    if t.len() < 7 && "<think>".starts_with(t) {
+        return None;
+    }
+    match t.strip_prefix("<think>") {
+        Some(rest) => rest.find("</think>").map(|e| rest[e + 8..].trim_start()),
+        None => Some(raw),
+    }
+}
+
+impl OpenAiStream {
+    pub fn feed(&mut self, v: &Value, sink: Option<&TextSink>) {
+        if v["error"].is_object() || v["error"].is_string() {
+            self.error = Some(error_detail(v));
+            return;
+        }
+        if v["usage"].is_object() {
+            self.usage = v["usage"].clone();
+        }
+        let Some(c) = v["choices"].get(0) else { return };
+        let d = if c["delta"].is_object() { &c["delta"] } else { &c["message"] };
+        if let Some(t) = d["content"].as_str().filter(|t| !t.is_empty()) {
+            self.content.push_str(t);
+            if let Some(part) = shown_part(&self.content) {
+                if part.len() > self.shown {
+                    if let Some(s) = sink {
+                        let _ = s.send(part[self.shown..].to_string());
+                    }
+                    self.shown = part.len();
+                }
+            }
+        }
+        if let Some(r) = d["reasoning_content"].as_str().or_else(|| d["reasoning"].as_str()) {
+            self.reasoning.push_str(r);
+        }
+        for tc in d["tool_calls"].as_array().into_iter().flatten() {
+            let id = tc["id"].as_str().filter(|i| !i.is_empty());
+            let at = match tc["index"].as_u64() {
+                Some(n) => n as usize,
+                None => match id {
+                    Some(id) if !self.calls.iter().any(|c| c.0 == id) => self.calls.len(),
+                    Some(id) => self.calls.iter().position(|c| c.0 == id).unwrap_or(0),
+                    None => self.calls.len().saturating_sub(1),
+                },
+            };
+            while self.calls.len() <= at {
+                self.calls.push((String::new(), String::new(), String::new(), Value::Null));
+            }
+            let call = &mut self.calls[at];
+            if let Some(id) = id {
+                call.0 = id.to_string();
+            }
+            let f = &tc["function"];
+            if let Some(n) = f["name"].as_str().filter(|n| !n.is_empty()) {
+                if call.1.is_empty() {
+                    call.1 = n.to_string();
+                }
+            }
+            match &f["arguments"] {
+                Value::String(s) => call.2.push_str(s),
+                a @ Value::Object(_) => call.2 = a.to_string(),
+                _ => {}
+            }
+            if tc["extra_content"].is_object() {
+                call.3 = tc["extra_content"].clone();
+            }
+        }
+        if let Some(f) = c["finish_reason"].as_str().filter(|f| !f.is_empty()) {
+            self.finish = Some(f.to_string());
+        }
+    }
+
+    /// A resposta inteira no formato sem partes (para `from_openai`), ou o motivo do erro.
+    pub fn finish(self) -> Result<Value, String> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let Some(finish) = self.finish else { return Err("a resposta parou antes do fim".into()) };
+        let calls: Vec<Value> = self
+            .calls
+            .into_iter()
+            .filter(|c| !c.1.is_empty())
+            .map(|(id, name, args, extra)| {
+                let mut call = json!({ "id": id, "type": "function", "function": { "name": name, "arguments": if args.trim().is_empty() { "{}".to_string() } else { args } } });
+                if extra.is_object() {
+                    call["extra_content"] = extra;
+                }
+                call
+            })
+            .collect();
+        let mut msg = json!({ "role": "assistant", "content": self.content });
+        if !self.reasoning.is_empty() {
+            msg["reasoning_content"] = json!(self.reasoning);
+        }
+        if !calls.is_empty() {
+            msg["tool_calls"] = json!(calls);
+        }
+        Ok(json!({ "choices": [{ "finish_reason": finish, "message": msg }], "usage": self.usage }))
+    }
 }
 
 // ---------- Lista de modelos ----------
@@ -942,6 +1305,95 @@ mod tests {
         assert_eq!(parse_models(&dashscope, false)[0]["id"], "qwen-plus");
         let anthropic = json!({ "data": [{ "id": "claude-b", "display_name": "B" }, { "id": "claude-a", "display_name": "A" }] });
         assert_eq!(parse_models(&anthropic, true)[0]["id"], "claude-b");
+    }
+
+    #[test]
+    fn sse_em_pedacos() {
+        let mut p = SseParser::default();
+        assert!(p.push(b"event: x
+data: {\"a\"").is_empty());
+        let out = p.push(b":1}
+
+data: [DONE]
+
+");
+        assert_eq!(out, vec![r#"{"a":1}"#.to_string(), "[DONE]".to_string()]);
+        assert!(p.push(b"data: fim").is_empty());
+        assert_eq!(p.end().as_deref(), Some("fim"));
+    }
+
+    #[test]
+    fn monta_a_resposta_da_anthropic_em_partes() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = AnthropicStream::default();
+        let evs = [
+            json!({ "type": "message_start", "message": { "model": "claude-x", "usage": { "input_tokens": 50, "output_tokens": 1 } } }),
+            json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "thinking", "thinking": "" } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "thinking_delta", "thinking": "hmm" } }),
+            json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "signature_delta", "signature": "sig" } }),
+            json!({ "type": "content_block_start", "index": 1, "content_block": { "type": "text", "text": "" } }),
+            json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "text_delta", "text": "Vou " } }),
+            json!({ "type": "content_block_delta", "index": 1, "delta": { "type": "text_delta", "text": "mandar." } }),
+            json!({ "type": "content_block_start", "index": 2, "content_block": { "type": "tool_use", "id": "toolu_1", "name": "send_message", "input": {} } }),
+            json!({ "type": "content_block_delta", "index": 2, "delta": { "type": "input_json_delta", "partial_json": "{\"text\":" } }),
+            json!({ "type": "content_block_delta", "index": 2, "delta": { "type": "input_json_delta", "partial_json": "\"oi\"}" } }),
+            json!({ "type": "content_block_stop", "index": 2 }),
+            json!({ "type": "message_delta", "delta": { "stop_reason": "tool_use" }, "usage": { "output_tokens": 30 } }),
+        ];
+        for e in &evs {
+            s.feed(e, Some(&tx));
+        }
+        let v = s.finish().unwrap();
+        assert_eq!(v["stop_reason"], "tool_use");
+        assert_eq!(v["content"][0], json!({ "type": "thinking", "thinking": "hmm", "signature": "sig" }));
+        assert_eq!(v["content"][1]["text"], "Vou mandar.");
+        assert_eq!(v["content"][2]["input"], json!({ "text": "oi" }));
+        assert_eq!(v["usage"]["input_tokens"], 50);
+        assert_eq!(v["usage"]["output_tokens"], 30);
+        let mut got = String::new();
+        while let Ok(t) = rx.try_recv() {
+            got.push_str(&t);
+        }
+        assert_eq!(got, "Vou mandar.");
+        let mut cut = AnthropicStream::default();
+        cut.feed(&evs[0], None);
+        assert!(cut.finish().is_err(), "sem o fim, é erro");
+        let mut over = AnthropicStream::default();
+        over.feed(&json!({ "type": "error", "error": { "type": "overloaded_error", "message": "Overloaded" } }), None);
+        assert_eq!(over.finish().unwrap_err().0, 529);
+    }
+
+    #[test]
+    fn monta_a_resposta_da_openai_em_partes() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = OpenAiStream::default();
+        let chunks = [
+            json!({ "choices": [{ "delta": { "role": "assistant", "content": "<thi" } }] }),
+            json!({ "choices": [{ "delta": { "content": "nk>pensando</think>
+
+Olá" } }] }),
+            json!({ "choices": [{ "delta": { "content": ", tudo bem?" } }] }),
+            json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call_1", "type": "function", "function": { "name": "send_message", "arguments": "{\"te" } }] } }] }),
+            json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": "xt\":\"a\"}" } }] } }] }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] }),
+            json!({ "choices": [], "usage": { "prompt_tokens": 100, "completion_tokens": 9 } }),
+        ];
+        for c in &chunks {
+            s.feed(c, Some(&tx));
+        }
+        let v = from_openai(&s.finish().unwrap(), LOCAL);
+        assert_eq!(v["stop_reason"], "tool_use");
+        assert_eq!(v["content"][0], json!({ "type": "text", "text": "Olá, tudo bem?" }));
+        assert_eq!(v["content"][1]["input"], json!({ "text": "a" }));
+        assert_eq!(v["usage"]["input_tokens"], 100);
+        let mut got = String::new();
+        while let Ok(t) = rx.try_recv() {
+            got.push_str(&t);
+        }
+        assert_eq!(got, "Olá, tudo bem?", "o raciocínio entre <think> não aparece");
+        let mut cut = OpenAiStream::default();
+        cut.feed(&chunks[2], None);
+        assert!(cut.finish().is_err());
     }
 
     #[test]

@@ -14579,10 +14579,11 @@ html.framed .profile-bar > .agent-top {
   padding-top: 6px;
   border-top: 1px solid var(--glass-border);
 }
+/* o estado e os botões na mesma linha; a dica ("diga …") vai na linha de baixo */
 .agent-top-row {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 4px 8px;
   /* 36 px + 6 px de cada lado + a borda = 50 px, a altura das opções de áudio */
   min-height: 36px;
@@ -14612,10 +14613,18 @@ html.framed .profile-bar > .agent-top {
   opacity: 0.85;
 }
 .agent-top-actions {
+  flex: none;
   display: inline-flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 4px;
   margin-left: auto;
+}
+.agent-top-hint {
+  margin-top: -4px;
+  padding-left: 23px;
+  font-size: 12px;
+  opacity: 0.85;
+  overflow-wrap: anywhere;
 }
 .agent-top-btn {
   display: inline-flex;
@@ -14676,6 +14685,11 @@ html.framed .profile-bar > .agent-top {
 }
 /* no celular a barra é estreita: o painel desce logo abaixo dela, na largura da tela (e, dentro de uma conversa,
    onde a barra some, fica embaixo do cabeçalho da conversa) */
+/* no celular, os botões descem se não couberem ao lado do estado */
+.mobile-app .agent-top-row,
+.mobile-app .agent-top-actions {
+  flex-wrap: wrap;
+}
 .mobile-app .profile-bar > .agent-top,
 .mobile-app .agent-top {
   translate: none;
@@ -15123,4 +15137,195 @@ html.framed .profile-bar > .agent-top {
 }
 .trigger-form input:first-child {
   flex: 1 1 180px;
+}
+
+/* Transcrição (components/Transcribe.jsx): o ditado nas caixas de texto e o "Transcrever" dos áudios */
+.dictate-btn.recording {
+  position: relative;
+  overflow: visible;
+  color: var(--danger-ink);
+}
+/* gravando, continua vermelho com o mouse em cima (o botão do assistente fica roxo no hover) */
+.dictate-btn.recording:hover:not(:disabled) {
+  color: var(--danger-ink);
+  border-color: var(--danger-ink);
+}
+.dictate-stop {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+}
+.dictate-stop svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.dictate-stop .track {
+  fill: none;
+  stroke: color-mix(in srgb, var(--danger-ink) 22%, transparent);
+  stroke-width: 2.5;
+}
+.dictate-stop .fill {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.25s linear;
+}
+.dictate-time {
+  position: absolute;
+  top: -8px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 15px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: #fff;
+  background: var(--danger-ink);
+  pointer-events: none;
+}
+/* os últimos 30 s antes de parar sozinho */
+.dictate-time.ending {
+  animation: dictate-ending 1s steps(2, start) infinite;
+}
+@keyframes dictate-ending {
+  50% {
+    opacity: 0.55;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dictate-time.ending {
+    animation: none;
+  }
+}
+.edit-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+.voice-note-box {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: min(420px, 100%);
+  vertical-align: middle;
+}
+.voice-transcribe {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--row-hover-border);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.voice-transcribe:hover,
+.voice-transcribe.on {
+  color: var(--link);
+  border-color: currentColor;
+}
+.voice-transcribe:disabled {
+  cursor: progress;
+}
+.voice-transcript {
+  margin: 0;
+  padding: 6px 10px;
+  border-left: 3px solid var(--row-sel-border);
+  border-radius: 6px;
+  background: var(--row-hover);
+  font-size: 13.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.voice-transcript.error {
+  color: var(--danger-ink);
+}
+.file-audio-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.file-audio-row audio {
+  min-width: 0;
+  flex: 1;
+}
+
+/* Assistente (veja agent.css): o aviso de fora do ar, parar a fala e o ícone dele enquanto trabalha; aqui porque
+   aparecem fora do balão (o painel do topo, o trilho, o botão flutuante). */
+/* ---------- algo do servidor de modelos fora do ar ---------- */
+.health-alert {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  margin-left: 6px;
+  vertical-align: -2px;
+  color: #d64535;
+  cursor: help;
+  border-radius: 50%;
+}
+.health-alert svg {
+  fill: color-mix(in srgb, #d64535 14%, transparent);
+}
+.health-alert:focus-visible {
+  outline: 2px solid var(--link);
+}
+.agent-title b {
+  display: inline-flex;
+  align-items: center;
+}
+.agent-top-row .health-alert {
+  margin-left: 0;
+}
+
+/* ---------- parar a fala ---------- */
+.agent-compose .agent-mic.stop {
+  background: #d64535;
+  border-color: #d64535;
+  color: #fff;
+  animation: none;
+}
+.agent-top-btn.stop {
+  color: #d64535;
+  border-color: color-mix(in srgb, #d64535 45%, transparent);
+}
+.stop-words .banned-words {
+  margin-top: 6px;
+}
+
+/* ---------- o ícone do assistente enquanto ele trabalha ou fala ---------- */
+.agent-ico-speak {
+  animation: agent-ico-speak 1.2s ease-in-out infinite;
+}
+@keyframes agent-ico-speak {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.12); }
+}
+.agent-fab.thinking,
+.guild-rail .agent-gel.thinking {
+  animation: agent-busy-pulse 1.6s ease-in-out infinite;
+}
+@keyframes agent-busy-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, #7b5cf0 50%, transparent); }
+  50% { box-shadow: 0 0 0 7px color-mix(in srgb, #7b5cf0 0%, transparent); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-caret,
+  .agent-ico-speak,
+  .agent-fab.thinking,
+  .guild-rail .agent-gel.thinking {
+    animation: none;
+  }
 }

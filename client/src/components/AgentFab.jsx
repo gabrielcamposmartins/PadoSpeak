@@ -7,8 +7,8 @@
  * telas): aí o botão sobe até achar um lugar livre, para não cobrir nada.
  */
 import { useEffect, useState } from 'react';
-import { Sparkles } from 'lucide-react';
 import { useStore } from '../store.js';
+import AgentIcon, { useAgentActivity } from './AgentIcon.jsx';
 import { formatHotkey, hotkeysOf } from '../lib/hotkeys.js';
 
 const SIZE = 52;
@@ -69,6 +69,7 @@ export default function AgentFab() {
   const open = useStore((s) => s.agentOpen);
   const hotkey = useStore((s) => hotkeysOf(s.prefs).agent);
   const lift = useClearSpot();
+  const act = useAgentActivity();
   // o balão aberto acompanha o botão quando ele sobe ou desce
   useEffect(() => {
     window.dispatchEvent(new Event('agent-fab-moved'));
@@ -77,15 +78,15 @@ export default function AgentFab() {
   return (
     <button
       type="button"
-      className={`agent-fab${open ? ' on' : ''}`}
+      className={`agent-fab${open ? ' on' : ''}${act ? ` ${act}` : ''}`}
       style={{ right: EDGE, bottom: EDGE + lift }}
-      title={`Assistente: peça o que precisar sobre o que está na tela${hint}`}
+      title={act === 'thinking' ? 'Assistente: pensando…' : act === 'speaking' ? 'Assistente: respondendo' : `Assistente: peça o que precisar sobre o que está na tela${hint}`}
       aria-label="Assistente"
       aria-expanded={open}
       data-agent-toggle=""
       onClick={() => useStore.getState().toggleAgent()}
     >
-      <Sparkles size={24} />
+      <AgentIcon size={24} />
     </button>
   );
 }

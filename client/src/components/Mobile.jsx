@@ -26,6 +26,7 @@ import { unreadTotal, useAcross } from './conn.jsx';
 import Avatar from './Avatar.jsx';
 import { FormattedText } from './Emotes.jsx';
 import { AgentTopPanel } from './VoiceAgent.jsx';
+import AgentIcon from './AgentIcon.jsx';
 import { useAppBackground, ProfileBar, GuildRail, ChannelSidebar, Main, VoiceStatus, StatusMenu, UpdateBanner } from './Shell.jsx';
 import { HomeSidebar, FriendsPage, FriendTabs } from './Home.jsx';
 import MusicPanel from './MusicPanel.jsx';
@@ -63,7 +64,7 @@ function TabBar() {
   const tabs = [
     ['chats', 'Conversas', MessageCircle, unread],
     ['friends', 'Amigos', Users, pending],
-    ...(agent ? [['agent', 'Assistente', Sparkles, 0]] : []),
+    ...(agent ? [['agent', 'Assistente', AgentIcon, 0]] : []),
     ['servers', 'Servidores', LayoutGrid, serverAlerts],
     ['me', 'Eu', UserRound, 0],
   ];

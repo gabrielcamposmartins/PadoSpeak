@@ -7,6 +7,7 @@
  * O servidor confere tudo com o login da pessoa (um canal que ela não vê não traz nada) e completa o resto:
  * os canais do servidor, quem está em cada canal de voz e a chamada em que ela está.
  */
+import { TAB_ID } from './tab.js';
 import { useStore, activeVoiceConn } from '../store.js';
 import { plain } from './text.js';
 
@@ -43,6 +44,7 @@ export function requestContext() {
     ...place(s),
     page: { kind: pageKind(s) },
     callQuality,
+    tab: TAB_ID,
   };
 }
 

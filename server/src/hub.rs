@@ -845,6 +845,11 @@ impl Hub {
         self.state.lock().unwrap().user_conns.get(user_id).is_some_and(|c| !c.is_empty())
     }
 
+    /// A pessoa tem algum app ligado agora (mesmo invisível).
+    pub fn has_conn(&self, user_id: &str) -> bool {
+        self.state.lock().unwrap().user_conns.get(user_id).is_some_and(|c| !c.is_empty())
+    }
+
     pub fn is_online(&self, user_id: &str) -> bool {
         Self::visible(&self.state.lock().unwrap(), user_id)
     }

@@ -7,7 +7,7 @@
  * - `useAgentVoice` + `AgentMicButton`: conversar por voz na janela do assistente.
  */
 import { useEffect, useRef, useState } from 'react';
-import { Sparkles, Mic, MicOff, LoaderCircle, Volume2, Volume1, VolumeX, Pause, Play, Zap, X, Ban, AudioLines, History } from 'lucide-react';
+import { Sparkles, Mic, MicOff, LoaderCircle, Volume2, Volume1, VolumeX, Pause, Play, Zap, X, Ban, AudioLines, History, Square, CircleAlert } from 'lucide-react';
 import { useStore } from '../store.js';
 import { startListening, playSpeech, stopSpeech, openMic } from '../lib/voiceAgent.js';
 import { requestContext } from '../lib/agentContext.js';
@@ -38,8 +38,10 @@ export function GuildVoiceAgent({ guildId }) {
       const d = await st.api().put(`/api/agent/voice/guilds/${guildId}`, patch);
       useStore.setState((s) => ({ voiceAgent: { ...s.voiceAgent, [guildId]: d } }));
       setWord(d.word);
+      return true;
     } catch (e) {
       st.notify(e.message);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -86,6 +88,18 @@ export function GuildVoiceAgent({ guildId }) {
             alguém dita o pedido, o assistente não ouve os outros.
           </small>
         </form>
+      )}
+      {cfg.enabled && (
+        <>
+          <StopWordsEditor
+            label="Frases para parar a fala"
+            words={cfg.stopWords || []}
+            defaults={cfg.stopWordsDefault || []}
+            busy={busy}
+            onSave={(list) => save({ stopWords: list })}
+            hint="Enquanto o assistente responde na chamada, qualquer pessoa dela que fale uma destas frases (sozinha ou com até duas palavras a mais) faz ele parar de falar para todos. Também dá para parar no botão do painel do topo."
+          />
+        </>
       )}
       <label className="checkbox">
         <input type="checkbox" checked={Boolean(cfg.auto)} disabled={busy} onChange={(e) => save({ auto: e.target.checked })} />
@@ -174,7 +188,7 @@ const WINDOW_STATE = {
 };
 
 /** O pedido em andamento (ou a última resposta, por alguns segundos). */
-function Card({ who, ask, state, text }) {
+function Card({ who, ask, state, text, stoppedBy, word }) {
   return (
     <div className="agent-top-card">
       <div className="agent-top-ask">
@@ -185,6 +199,13 @@ function Card({ who, ask, state, text }) {
         {state === 'thinking' ? (
           <>
             <LoaderCircle size={13} className="spin" aria-hidden="true" /> Pensando…
+          </>
+        ) : state === 'stopped' ? (
+          <>
+            <Square size={11} aria-hidden="true" />{' '}
+            <span>
+              Parou de falar{stoppedBy ? ` (${plain(stoppedBy.displayName || 'alguém')}${word ? `: “${word}”` : ''})` : ''}
+            </span>
           </>
         ) : text ? (
           <>
@@ -197,8 +218,10 @@ function Card({ who, ask, state, text }) {
 }
 
 /** O assistente da chamada (o do dono do servidor): estado, a vez de quem chamou, pausas e o pedido em andamento. */
-function CallSection() {
+function CallSection({ health }) {
   const guildId = useStore((s) => (s.voice?.dm ? null : s.voice?.guildId));
+  const channelId = useStore((s) => s.voice?.channelId);
+  const speaking = useStore((s) => s.agentSpeaking);
   const cfg = useStore((s) => (guildId ? s.voiceAgent[guildId] : null));
   const mine = useStore((s) => s.callAgent);
   const last = useStore((s) => s.callAgentLast);
@@ -230,7 +253,6 @@ function CallSection() {
               const end = cfg.triggerCount > 0 ? 'os' : 'as';
               return pausedMe ? `${cap} pausad${end} para você` : `${cap} ligad${end}`;
             })()}
-            {!pausedMe && <small> · {cfg.musicVoice ? `diga “${cfg.musicWords?.[0]?.word || 'toque'} <música>”` : 'falar a frase de um gatilho dispara o evento dele'}</small>}
           </span>
           <span className="agent-top-actions">
             <HeardButton guildId={guildId} />
@@ -245,6 +267,9 @@ function CallSection() {
             </button>
           </span>
         </div>
+        {!pausedMe && (
+          <div className="agent-top-hint">{cfg.musicVoice ? `Diga “${cfg.musicWords?.[0]?.word || 'toque'} <música>”` : 'Falar a frase de um gatilho dispara o evento dele'}</div>
+        )}
       </div>
     );
   }
@@ -255,16 +280,28 @@ function CallSection() {
   else if (pausedMe) label = 'Assistente pausado para você (não fala nem ouve as respostas)';
   else label = mine ? CALL_STATE[mine.state] || CALL_STATE.listening : 'Assistente na chamada';
   const showLast = last && (last.state === 'thinking' || now - last.at < 20000);
-  const hint = !cfg.blockedMe && !pausedAll && !floor && !pausedMe && mine?.state !== 'off' ? `diga “${word}”` : null;
+  // a resposta tocando agora: o botão de parar (para todos da chamada, como dizer "para de falar")
+  const canStop = last?.state === 'speak' && speaking && !pausedMe && !cfg.blockedMe;
+  const stopAll = () => {
+    stopSpeech();
+    st.api()
+      .post(`/api/agent/voice/channels/${channelId}/stop-speech`, {})
+      .catch(() => {});
+  };
+  const hint = !cfg.blockedMe && !pausedAll && !floor && !pausedMe && mine?.state !== 'off' ? `Diga “${word}” e o pedido` : null;
   return (
     <div className={`agent-top-sec${floor ? ' floor' : ''}${pausedAll ? ' paused' : ''}`}>
       <div className="agent-top-row">
         <Sparkles size={15} className="agent-top-ico" aria-hidden="true" />
-        <span className="agent-top-label">
-          {label}
-          {hint && <small> · {hint}</small>}
-        </span>
+        <span className="agent-top-label">{label}</span>
+        <HealthAlert health={health} voice />
         <span className="agent-top-actions">
+          {canStop && (
+            <button type="button" className="agent-top-btn stop" onClick={stopAll} title="Parar a fala do assistente para todos (ou diga “para de falar”)">
+              <Square size={11} fill="currentColor" />
+              Parar
+            </button>
+          )}
           <HeardButton guildId={guildId} />
           {!pausedMe && <SpeechVolume />}
           {!pausedAll && !cfg.blockedMe && (
@@ -303,15 +340,16 @@ function CallSection() {
           )}
         </span>
       </div>
+      {hint && <div className="agent-top-hint">{hint}</div>}
       {mine?.partial && !pausedAll && <div className="agent-top-heard">“{mine.partial}”</div>}
       {mine?.error && <div className="agent-top-note">{mine.error}</div>}
-      {showLast && <Card who={plain(last.by?.displayName || 'Alguém')} ask={last.ask} state={last.state} text={last.text} />}
+      {showLast && <Card who={plain(last.by?.displayName || 'Alguém')} ask={last.ask} state={last.state} text={last.text} stoppedBy={last.stoppedBy} word={last.word} />}
     </div>
   );
 }
 
-/** O assistente da janela ouvindo (a conversa por voz no balão do assistente). */
-function WindowSection() {
+/** O assistente da janela ouvindo (a conversa por voz no balão do assistente; continua com o balão fechado). */
+function WindowSection({ health }) {
   const w = useStore((s) => s.windowAgent);
   if (!w) return null;
   return (
@@ -319,8 +357,18 @@ function WindowSection() {
       <div className="agent-top-row">
         {w.state === 'thinking' || w.state === 'connecting' ? <LoaderCircle size={15} className="spin agent-top-ico" /> : <Mic size={15} className="agent-top-ico" />}
         <span className="agent-top-label">{WINDOW_STATE[w.state] || WINDOW_STATE.listening}</span>
+        <HealthAlert health={health} />
         <span className="agent-top-actions">
+          {w.state === 'speaking' && (
+            <button type="button" className="agent-top-btn stop" onClick={stopWindowSpeech} title="Parar de falar (ou diga “para de falar”)">
+              <Square size={11} fill="currentColor" />
+              Parar
+            </button>
+          )}
           <SpeechVolume />
+          <button type="button" className="agent-top-btn icon" onClick={() => stopWindowVoice()} title="Desligar a conversa por voz com o seu assistente" aria-label="Desligar a conversa por voz">
+            <MicOff size={13} />
+          </button>
         </span>
       </div>
       {w.partial && <div className="agent-top-heard">“{w.partial}”</div>}
@@ -351,6 +399,7 @@ const HEARD_KIND = {
   sound: ['Som', 'sound'],
   event: ['Gatilho', 'sound'],
   music: ['Música', 'music'],
+  stop: ['Parar a fala', 'ok'],
   filtered: ['Filtro', 'warn'],
   ignored: ['Ignorada', 'warn'],
   none: ['Sem ativação', 'none'],
@@ -620,99 +669,158 @@ function SpeechVolume() {
 
 /** Na barra de cena do topo: flutua ao lado das opções de áudio, sem empurrar nada, enquanto algum assistente ouve. */
 export function AgentTopPanel() {
+  // 'on': ouvindo a chamada; 'down': o servidor tem o assistente (ou gatilhos), mas a voz não está ao alcance
   const call = useStore((s) => {
     const g = s.voice && !s.voice.dm ? s.voiceAgent[s.voice.guildId] : null;
-    return Boolean(g?.available && ((g.enabled && g.ownerReady) || g.triggerCount > 0 || g.musicVoice));
+    if (!g || !((g.enabled && g.ownerReady) || g.triggerCount > 0 || g.musicVoice)) return null;
+    return g.available ? 'on' : 'down';
   });
   const win = useStore((s) => Boolean(s.windowAgent));
   if (!call && !win) return null;
+  return <TopPanel call={call} win={win} />;
+}
+
+function TopPanel({ call, win }) {
+  const health = useModelsHealth();
+  const down = call === 'down' && healthProblems(health, { voice: true }).length > 0;
+  if (call !== 'on' && !down && !win) return null;
   return (
     <div className="agent-top glass" role="status" aria-live="polite" aria-label="Assistente ouvindo">
-      {call && <CallSection />}
-      {win && <WindowSection />}
+      {call === 'on' && <CallSection health={health} />}
+      {down && (
+        <div className="agent-top-sec">
+          <div className="agent-top-row">
+            <MicOff size={15} className="agent-top-ico" aria-hidden="true" />
+            <span className="agent-top-label">Assistente sem ouvir a chamada</span>
+            <HealthAlert health={health} voice />
+          </div>
+          <div className="agent-top-hint">O servidor de modelos de voz está fora do ar</div>
+        </div>
+      )}
+      {win && <WindowSection health={health} />}
     </div>
   );
 }
 
 /**
- * Conversar por voz na janela do assistente: cada fala vira um pedido e a resposta é falada aqui. `onAsk(texto)`:
- * o pedido entendido (o balão mostra enquanto o assistente pensa). O estado também vai para o painel do topo.
+ * Conversar por voz na janela do assistente: cada fala vira um pedido e a resposta é falada aqui. A conversa fica fora
+ * do balão (na loja, `windowAgent`): fechar o balão não para de ouvir nem de responder; o painel do topo mostra o
+ * estado. Enquanto a resposta toca, o microfone continua ligado só para as frases de parar ("para de falar", "ok"…),
+ * que o servidor reconhece (`stop`); o botão de parar faz o mesmo.
  */
-export function useAgentVoice({ onAsk } = {}) {
-  const [st, setSt] = useState({ on: false, state: 'off', partial: '', error: null, ask: '', reply: '' });
-  const ref = useRef(null);
-  const set = (patch) => setSt((s) => ({ ...s, ...patch }));
-  useEffect(() => {
-    useStore.setState({ windowAgent: st.on ? { state: st.state, partial: st.partial, error: st.error, ask: st.ask, reply: st.reply } : null });
-  }, [st]);
-  const stop = (error = null) => {
-    const cur = ref.current;
-    ref.current = null;
-    cur?.ctl?.stop();
-    cur?.mic.getTracks().forEach((t) => t.stop());
-    stopSpeech();
-    setSt({ on: false, state: 'off', partial: '', error, ask: '', reply: '' });
-    useStore.setState({ windowAgent: null });
-    if (error) useStore.getState().notify(error, 'info');
-  };
-  const start = async () => {
-    if (ref.current) return;
-    const store = useStore.getState();
-    const { base, token } = store.voiceLink();
-    set({ on: true, state: 'connecting', error: null, partial: '' });
-    let mic;
-    try {
-      mic = await openMic(store.prefs.devices?.mic);
-    } catch (e) {
-      return stop(e.name === 'NotAllowedError' ? 'O microfone foi bloqueado: libere nas permissões do navegador.' : `Microfone indisponível (${e.message}).`);
-    }
-    const session = { mic, ctl: null };
-    ref.current = session;
-    const onEvent = (ev) => {
-      if (ref.current !== session) return;
-      switch (ev.type) {
-        case 'ready':
-          return set({ state: 'listening' });
-        case 'partial':
-          return set({ partial: ev.text });
-        case 'final':
-          if (ev.command) {
-            onAsk?.(ev.text);
-            return set({ partial: '', state: 'thinking', ask: ev.text, reply: '', error: null });
-          }
-          return set({ partial: '' });
-        case 'thinking':
-          return set({ state: 'thinking' });
-        case 'busy':
-          return set({ error: 'O assistente ainda está cuidando do pedido anterior.' });
-        case 'failed':
-          return console.warn('[assistente]', ev.detail);
-        case 'speak':
-          set({ state: 'speaking', reply: ev.text });
-          // o microfone não deve ouvir a própria resposta
-          session.ctl.setPaused(true);
-          return playSpeech(`${base}/api/agent/voice/speech/${encodeURIComponent(ev.id)}`, { token, volume: useStore.getState().prefs.agentVoiceVolume ?? 1 }).then(() => {
-            if (ref.current !== session) return;
-            setTimeout(() => ref.current === session && session.ctl.setPaused(false), 300);
-            set({ state: 'listening', ask: '', reply: '' });
-          });
-        case 'error':
-          return set({ error: ev.error, state: 'listening' });
-        case 'down':
-          return stop('Não deu para falar com o assistente agora.');
-        case 'closed':
-          return stop();
-        default:
-      }
-    };
-    session.ctl = startListening({ base, token, mode: 'window', stream: mic, context: requestContext, onEvent });
-  };
-  useEffect(() => () => stop(), []);
-  return { ...st, start, stop: () => stop(), toggle: () => (ref.current ? stop() : start()) };
+let winSession = null; // { mic, ctl, endAfterSpeech }
+
+// O assistente ligou para alguém: a conversa por voz com ele desliga depois da resposta (senão ele ouviria a ligação
+// e cada frase viraria um pedido).
+if (typeof window !== 'undefined') {
+  window.addEventListener('agent-call-started', () => {
+    const s = winSession;
+    if (!s) return;
+    s.endAfterSpeech = true;
+    setTimeout(() => winSession === s && stopWindowVoice(), 60_000);
+  });
 }
 
-/** O botão de falar com o assistente (ao lado do mandar, na janela dele). */
+function setWin(patch) {
+  useStore.setState((s) => ({ windowAgent: { ...(s.windowAgent || { state: 'off', partial: '', error: null, ask: '', reply: '' }), ...patch } }));
+}
+
+export function stopWindowVoice(error = null) {
+  const cur = winSession;
+  winSession = null;
+  cur?.ctl?.stop();
+  cur?.mic.getTracks().forEach((t) => t.stop());
+  stopSpeech();
+  useStore.setState({ windowAgent: null });
+  if (error) useStore.getState().notify(error, 'info');
+}
+
+/** Para só a resposta que está tocando (a conversa por voz continua ouvindo). */
+export function stopWindowSpeech() {
+  stopSpeech();
+}
+
+export async function startWindowVoice() {
+  if (winSession) return;
+  const store = useStore.getState();
+  const { base, token } = store.voiceLink();
+  setWin({ state: 'connecting', error: null, partial: '', ask: '', reply: '' });
+  let mic;
+  try {
+    mic = await openMic(store.prefs.devices?.mic);
+  } catch (e) {
+    return stopWindowVoice(e.name === 'NotAllowedError' ? 'O microfone foi bloqueado: libere nas permissões do navegador.' : `Microfone indisponível (${e.message}).`);
+  }
+  const session = { mic, ctl: null };
+  winSession = session;
+  const mine = () => winSession === session;
+  const onEvent = (ev) => {
+    if (!mine()) return;
+    switch (ev.type) {
+      case 'ready':
+        return setWin({ state: 'listening' });
+      case 'partial':
+        return setWin({ partial: ev.text });
+      case 'final':
+        if (ev.command) return setWin({ partial: '', state: 'thinking', ask: ev.text, reply: '', error: null });
+        return setWin({ partial: '' });
+      case 'thinking':
+        return setWin({ state: 'thinking' });
+      case 'busy':
+        return setWin({ error: 'O assistente ainda está cuidando do pedido anterior.' });
+      case 'failed':
+        return console.warn('[assistente]', ev.detail);
+      case 'stop':
+        // falou uma frase de parar: corta a resposta (o servidor já sabe)
+        return stopSpeech();
+      case 'speak':
+        setWin({ state: 'speaking', reply: ev.text, error: null });
+        session.ctl.send({ type: 'speaking', on: true });
+        return playSpeech(`${base}/api/agent/voice/speech/${encodeURIComponent(ev.id)}`, { token, volume: useStore.getState().prefs.agentVoiceVolume ?? 1 }).then(() => {
+          if (!mine()) return;
+          if (session.endAfterSpeech) return stopWindowVoice();
+          session.ctl.send({ type: 'speaking', on: false });
+          setWin({ state: 'listening', ask: '', reply: '' });
+        });
+      case 'error':
+        if (session.endAfterSpeech) return stopWindowVoice();
+        return setWin({ error: ev.error, state: 'listening' });
+      case 'down':
+        return stopWindowVoice('Não deu para falar com o assistente agora.');
+      case 'closed':
+        return stopWindowVoice();
+      default:
+    }
+  };
+  session.ctl = startListening({ base, token, mode: 'window', stream: mic, context: requestContext, onEvent });
+}
+
+/** O estado da conversa por voz da janela e os comandos (para o balão e o botão do microfone). */
+export function useAgentVoice() {
+  const w = useStore((s) => s.windowAgent);
+  return {
+    on: Boolean(w),
+    state: w?.state || 'off',
+    partial: w?.partial || '',
+    error: w?.error || null,
+    ask: w?.ask || '',
+    reply: w?.reply || '',
+    start: startWindowVoice,
+    stop: () => stopWindowVoice(),
+    stopSpeaking: stopWindowSpeech,
+    toggle: () => (winSession ? stopWindowVoice() : startWindowVoice()),
+  };
+}
+
+/** O botão de falar com o assistente (ao lado do mandar, na janela dele); enquanto a resposta toca, para a fala. */
 export function AgentMicButton({ voice, disabled }) {
+  if (voice.state === 'speaking') {
+    return (
+      <button type="button" className="agent-mic round on stop" onClick={voice.stopSpeaking} title="Parar de falar (ou diga “para de falar”)" aria-label="Parar de falar">
+        <Square size={14} fill="currentColor" />
+      </button>
+    );
+  }
   return (
     <button
       type="button"
@@ -725,6 +833,123 @@ export function AgentMicButton({ voice, disabled }) {
     >
       <Mic size={17} />
     </button>
+  );
+}
+
+/* ------------------------------------------------------------------ servidor de modelos fora do ar */
+
+/** O estado do LLM, do ASR e do TTS (`/api/agent/voice/health`), conferido a cada 30 s enquanto alguém mostra. */
+const health = { value: null, at: 0, subs: new Set(), timer: null, loading: null };
+
+function loadHealth() {
+  if (health.loading) return health.loading;
+  health.loading = useStore
+    .getState()
+    .api()
+    .get('/api/agent/voice/health')
+    .then((v) => {
+      health.value = v;
+      health.at = Date.now();
+      health.subs.forEach((f) => f(v));
+    })
+    .catch(() => {})
+    .finally(() => {
+      health.loading = null;
+    });
+  return health.loading;
+}
+
+/** `initial`: o que já veio junto de outra resposta (`GET /api/agent`). */
+export function useModelsHealth(initial = null) {
+  const [v, setV] = useState(health.value || initial);
+  useEffect(() => {
+    if (initial && !health.value) setV(initial);
+  }, [initial]);
+  useEffect(() => {
+    health.subs.add(setV);
+    if (Date.now() - health.at > 25_000) loadHealth();
+    if (!health.timer) health.timer = setInterval(loadHealth, 30_000);
+    return () => {
+      health.subs.delete(setV);
+      if (!health.subs.size) {
+        clearInterval(health.timer);
+        health.timer = null;
+      }
+    };
+  }, []);
+  return v;
+}
+
+/** O que está fora do ar, em frases (vazio: tudo certo ou não usado). `voice`: só o que importa para a voz. */
+export function healthProblems(h, { voice = false } = {}) {
+  if (!h) return [];
+  const out = [];
+  if (h.llm === false && h.llmUsed) out.push('O LLM do servidor de modelos está fora do ar: o assistente usa outra chave do app, se houver.');
+  if (h.asr === false) out.push(voice ? 'O reconhecimento de voz (ASR) está fora do ar: o assistente não ouve a chamada.' : 'O reconhecimento de voz (ASR) está fora do ar: falar com o assistente e transcrever áudios não funcionam.');
+  if (h.tts === false) out.push('A voz do assistente (TTS) está fora do ar: as respostas não são faladas.');
+  return out;
+}
+
+/** O ponto de exclamação vermelho: aparece quando algo do servidor de modelos está fora do ar; o aviso diz o quê. */
+export function HealthAlert({ health: h, voice = false, className = '' }) {
+  const problems = healthProblems(h, { voice });
+  if (!problems.length) return null;
+  const text = problems.join('\n');
+  return (
+    <span className={`health-alert ${className}`} role="img" aria-label={text} title={text} tabIndex={0} data-tip={text}>
+      <CircleAlert size={15} aria-hidden="true" />
+    </span>
+  );
+}
+
+/* ------------------------------------------------------------------ frases de parar a fala */
+
+/**
+ * As frases que, faladas enquanto o assistente responde, fazem ele parar de falar. `words`: a lista atual; `defaults`:
+ * as de sempre; `onSave(lista)`: guarda (lista vazia = as de sempre).
+ */
+export function StopWordsEditor({ words = [], defaults = [], busy, onSave, hint, label }) {
+  const [text, setText] = useState('');
+  const same = words.length === defaults.length && words.every((w, i) => w === defaults[i]);
+  return (
+    <div className="field stop-words">
+      {label && <label>{label}</label>}
+      <small>
+        {hint ||
+          'Falar uma destas frases enquanto o assistente responde faz ele parar de falar na hora (sozinha ou com até duas palavras a mais, como “ok, obrigado”). Maiúsculas, acentos e pontuação não importam.'}
+      </small>
+      <ul className="banned-words">
+        {words.map((w) => (
+          <li key={w}>
+            {w}
+            <button type="button" className="ico-btn" disabled={busy || words.length <= 1} aria-label={`Tirar ${w}`} title={words.length <= 1 ? 'Deixe pelo menos uma frase' : 'Tirar'} onClick={() => onSave(words.filter((x) => x !== w))}>
+              <X size={12} />
+            </button>
+          </li>
+        ))}
+      </ul>
+      <form
+        className="gs-name-row"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          const extra = text
+            .split(/[,\n]/)
+            .map((w) => w.trim())
+            .filter(Boolean);
+          if (extra.length && (await onSave([...words, ...extra]))) setText('');
+        }}
+      >
+        <input value={text} onChange={(e) => setText(e.target.value)} placeholder="frases separadas por vírgula (ex.: valeu, pode parar)" maxLength={200} aria-label="Frases para parar a fala" disabled={busy} />
+        <button className="btn small-btn" disabled={busy || !text.trim()}>
+          Adicionar
+        </button>
+        {!same && defaults.length > 0 && (
+          <button type="button" className="btn ghost small-btn" disabled={busy} onClick={() => onSave([])} title={`Voltar a: ${defaults.join(', ')}`}>
+            Restaurar
+          </button>
+        )}
+      </form>
+    </div>
   );
 }
 

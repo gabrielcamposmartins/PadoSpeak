@@ -17,7 +17,6 @@ import {
   RotateCcw,
   Check,
   X,
-  CircleCheck,
   CircleAlert,
   LoaderCircle,
   KeyRound,
@@ -30,13 +29,15 @@ import {
   MessageSquare,
   AudioLines,
   Cpu,
+  CircleDashed,
 } from 'lucide-react';
 import { useStore } from '../store.js';
 import { storage } from '../lib/api.js';
 import { RichText } from './Emotes.jsx';
 import { useLayout } from '../lib/layout.js';
 import { requestContext, scopeLabel } from '../lib/agentContext.js';
-import { useAgentVoice, AgentMicButton } from './VoiceAgent.jsx';
+import { useAgentVoice, AgentMicButton, HealthAlert, useModelsHealth } from './VoiceAgent.jsx';
+import { DictateButton } from './Transcribe.jsx';
 import './agent.css';
 
 const SUGGESTIONS = [
@@ -166,6 +167,16 @@ function saveCached(kind, value) {
   }
 }
 
+/** Junta o texto ao vivo que veio na conversa (`live`) com o que já chegou em partes: fica o mais completo da mesma volta. */
+function syncLive(d) {
+  useStore.setState((st) => {
+    const cur = st.agentLive;
+    if (d?.live) return { agentLive: cur && cur.round === d.live.round && cur.text.length > d.live.text.length ? cur : d.live };
+    if (cur && (!d?.busy || cur.round <= (d?.roundDone || 0))) return { agentLive: null };
+    return {};
+  });
+}
+
 /** `page`: a aba do assistente no celular (ocupa a tela; não fecha com Esc nem com toque fora). */
 export default function AgentPopover({ page = false }) {
   const [data, setDataState] = useState(() => loadCached('Cache'));
@@ -183,8 +194,11 @@ export default function AgentPopover({ page = false }) {
   };
   const [sending, setSending] = useState(false);
   const [draft, setDraft] = useState(null); // o que acabou de ser mandado, enquanto a resposta não vem
-  // conversar por voz (o pedido falado aparece como o mandado, enquanto a resposta não vem)
-  const voice = useAgentVoice({ onAsk: (t) => setDraft(t) });
+  // conversar por voz: a conversa fica na loja (continua com o balão fechado); o pedido falado aparece como o mandado
+  const voice = useAgentVoice();
+  // o texto que o assistente está escrevendo agora (chega em partes, `agent:delta`)
+  const live = useStore((s) => s.agentLive);
+  const stepTick = useStore((s) => s.agentStepTick);
   const [error, setError] = useState(null);
   const [picking, setPicking] = useState(false); // o seletor do modelo (conversa e voz) aberto
   const status = useStore((s) => s.agentStatus);
@@ -207,17 +221,22 @@ export default function AgentPopover({ page = false }) {
       .get('/api/agent')
       .then((d) => {
         setData(d);
+        syncLive(d);
         if (finished && !d?.busy && d?.error) setError(d.error);
         return d;
       })
       .catch((e) => setError(e.message));
+
+  // cada passo guardado (uma resposta, ferramentas feitas): busca a conversa, que já tem o texto e as ferramentas
+  useEffect(() => {
+    if (stepTick) load();
+  }, [stepTick]);
 
   // O pedido roda no servidor em segundo plano: quando ele termina, chega `agent:done` e a resposta é buscada.
   const doneTick = useStore((s) => s.agentDone);
   useEffect(() => {
     if (!doneTick) return;
     load(true);
-    if (voice.on) setDraft(null);
   }, [doneTick]);
 
   // o dono mudou quem usa a chave do app: confere de novo se dá para pedir
@@ -257,10 +276,12 @@ export default function AgentPopover({ page = false }) {
     return () => clearInterval(t);
   }, [data?.busy, sending]);
 
+  // acompanha o fim da conversa (enquanto o texto chega, só se a pessoa já estava lá embaixo)
+  const stick = useRef(true);
   useEffect(() => {
     const el = listRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [data, draft, status]);
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
+  }, [data, draft, status, live?.text, voice.state]);
 
   const act = async (fn, shown = null) => {
     setError(null);
@@ -309,7 +330,20 @@ export default function AgentPopover({ page = false }) {
 
   const items = data?.items || [];
   const pending = data?.pending || [];
-  const working = sending || data?.busy || voice.state === 'thinking';
+  const working = sending || data?.busy || voice.state === 'thinking' || Boolean(status);
+  const health = useModelsHealth(data?.health || null);
+  // o que aparece: a conversa guardada, o pedido que acabou de ir (escrito ou falado) e o texto que está chegando
+  const lastUser = [...items].reverse().find((m) => m.role === 'user');
+  const spoken = voice.state === 'thinking' && voice.ask && lastUser?.text !== voice.ask ? voice.ask : null;
+  const view = [...items];
+  if (draft || spoken) view.push({ role: 'user', text: draft || spoken });
+  const streaming = Boolean(live?.text) && working;
+  if (streaming) {
+    const part = { kind: 'text', text: live.text, live: true };
+    const last = view[view.length - 1];
+    if (last?.role === 'assistant') view[view.length - 1] = { ...last, parts: [...partsOf(last), part] };
+    else view.push({ role: 'assistant', parts: [part] });
+  }
   // o tamanho escolhido, sem passar da tela (no celular, só a altura)
   const sz = resize.size;
   const style = page
@@ -355,7 +389,10 @@ export default function AgentPopover({ page = false }) {
           <Sparkles size={18} />
         </span>
         <div className="agent-title">
-          <b>Assistente</b>
+          <b>
+            Assistente
+            <HealthAlert health={health} />
+          </b>
           <small>
             {data?.model ? (
               <button
@@ -393,6 +430,7 @@ export default function AgentPopover({ page = false }) {
             Auto
           </button>
         )}
+        {data?.ready && <ContextRing ctx={data.context} />}
         <button className="gloss round mini" onClick={reset} disabled={working || !items.length} title="Nova conversa (apaga esta)" aria-label="Nova conversa">
           <RotateCcw size={15} className="ico-blue" />
         </button>
@@ -422,7 +460,15 @@ export default function AgentPopover({ page = false }) {
         </div>
       )}
 
-      <div className="agent-list" ref={listRef} aria-live="polite">
+      <div
+        className="agent-list"
+        ref={listRef}
+        aria-live="polite"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+        }}
+      >
         {data && !data.ready && (
           <div className="agent-card">
             <KeyRound size={20} className="ico-purple" />
@@ -474,10 +520,9 @@ export default function AgentPopover({ page = false }) {
             </div>
           </div>
         )}
-        {items.map((m, i) => (
-          <Bubble key={i} item={m} />
+        {view.map((m, i) => (
+          <Bubble key={i} item={m} working={working && i === view.length - 1} />
         ))}
-        {draft && <Bubble item={{ role: 'user', text: draft }} />}
         {pending.length > 0 && !working && (
           <div className="agent-confirm" role="alertdialog" aria-label="Confirmar as ações do assistente">
             <b>O assistente quer:</b>
@@ -502,7 +547,7 @@ export default function AgentPopover({ page = false }) {
             </button>
           </div>
         )}
-        {working && (
+        {working && !(streaming && (!status || status === 'Pensando…')) && (
           <div className="agent-status">
             <LoaderCircle size={16} className="spin" />
             {status || 'Pensando…'}
@@ -538,6 +583,15 @@ export default function AgentPopover({ page = false }) {
           }}
           aria-label="Mensagem para o assistente"
         />
+        {data?.ready && !data?.full && (
+          <DictateButton
+            className="agent-mic round agent-dictate"
+            onText={(t) => {
+              setText(text.trim() ? `${text.replace(/\s+$/, '')} ${t}` : t);
+              inputRef.current?.focus();
+            }}
+          />
+        )}
         {data?.voice && <AgentMicButton voice={voice} disabled={!data?.ready || data?.full} />}
         <button className="go round" type="submit" disabled={!text.trim() || working} title="Mandar" aria-label="Mandar">
           <SendHorizontal size={17} />
@@ -725,7 +779,54 @@ function ModelPicker({ onClose, onChanged, onMore }) {
   );
 }
 
-function Bubble({ item }) {
+/** O texto e as ferramentas de uma resposta, na ordem (as conversas de antes só tinham `text` e `actions`). */
+function partsOf(item) {
+  if (Array.isArray(item.parts)) return item.parts;
+  return [...(item.actions || []).map((a) => ({ kind: 'tool', ...a })), ...(item.text ? [{ kind: 'text', text: item.text }] : [])];
+}
+
+/**
+ * A fatia do contexto que a conversa ocupa, num anel (o último pedido, como a API contou; ou uma estimativa). Perto do
+ * limite, as mensagens mais antigas começam a ficar de fora dos pedidos.
+ */
+function ContextRing({ ctx }) {
+  if (!ctx?.max) return null;
+  const pct = Math.max(0, Math.min(1, ctx.used / ctx.max));
+  const r = 7;
+  const c = 2 * Math.PI * r;
+  const tone = pct >= 0.85 ? 'high' : pct >= 0.6 ? 'mid' : 'low';
+  // em "mil" de 1024, como o seletor de contexto (32768 = 32 mil)
+  const k = (n) => (n >= 1024 ? `${(n / 1024).toLocaleString('pt-BR', { maximumFractionDigits: n >= 10240 ? 0 : 1 })} mil` : String(n));
+  const lines = [`Contexto usado: ${ctx.exact ? '' : 'cerca de '}${k(ctx.used)} de ${ctx.known ? '' : '~'}${k(ctx.max)} tokens (${Math.round(pct * 100)}%)`];
+  if (pct >= 0.85) lines.push('Perto do limite: as mensagens mais antigas começam a ficar de fora. Comece uma nova conversa para o assistente lembrar de tudo.');
+  if (!ctx.known) lines.push('Limite aproximado do modelo (para fixar, escolha o contexto no botão do modelo).');
+  const tip = lines.join('\n');
+  return (
+    <span className={`agent-ctx ${tone}`} title={tip} aria-label={tip} role="img" tabIndex={0}>
+      <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
+        <circle cx="10" cy="10" r={r} className="track" />
+        <circle cx="10" cy="10" r={r} className="fill" strokeDasharray={c} strokeDashoffset={c * (1 - pct)} transform="rotate(-90 10 10)" />
+      </svg>
+    </span>
+  );
+}
+
+/** Uma ferramenta que o assistente usou: uma pílula com o resultado (✓, ✗, rodando ou esperando confirmação). */
+function ToolPill({ tool, working }) {
+  const state = tool.ok === false ? 'fail' : tool.ok ? 'ok' : working ? 'run' : 'wait';
+  const Icon = { ok: Check, fail: X, run: LoaderCircle, wait: CircleDashed }[state];
+  const what = { ok: 'feito', fail: 'deu erro', run: 'fazendo agora', wait: 'não foi feito' }[state];
+  return (
+    <li className={`agent-tool ${state}`} title={`${tool.label} (${what})`}>
+      <span className="agent-tool-ico" aria-hidden="true">
+        <Icon size={11} strokeWidth={2.6} className={state === 'run' ? 'spin' : undefined} />
+      </span>
+      <span className="agent-tool-label">{tool.label}</span>
+    </li>
+  );
+}
+
+function Bubble({ item, working = false }) {
   const me = useStore((s) => s.me);
   if (item.role === 'user') {
     return (
@@ -736,26 +837,34 @@ function Bubble({ item }) {
       </div>
     );
   }
+  // as ferramentas seguidas ficam juntas numa linha de pílulas, entre os trechos de texto
+  const groups = [];
+  for (const p of partsOf(item)) {
+    const last = groups[groups.length - 1];
+    if (p.kind === 'tool') {
+      if (last?.kind === 'tools') last.list.push(p);
+      else groups.push({ kind: 'tools', list: [p] });
+    } else if (p.text) groups.push(p);
+  }
   return (
     <div className="agent-msg">
       <span className="agent-avatar small" aria-hidden="true">
         <Sparkles size={13} />
       </span>
       <div className="agent-body">
-        {item.actions?.length > 0 && (
-          <ul className="agent-actions">
-            {item.actions.map((a, i) => (
-              <li key={i} className={a.ok === false ? 'fail' : a.ok ? 'ok' : 'wait'}>
-                {a.ok === false ? <CircleAlert size={13} /> : a.ok ? <CircleCheck size={13} /> : <LoaderCircle size={13} />}
-                {a.label}
-              </li>
-            ))}
-          </ul>
-        )}
-        {item.text && (
-          <div className="agent-bubble">
-            <RichText text={item.text} me={me?.username} />
-          </div>
+        {groups.map((g, i) =>
+          g.kind === 'tools' ? (
+            <ul key={i} className="agent-tools" aria-label="O que o assistente fez">
+              {g.list.map((t, j) => (
+                <ToolPill key={j} tool={t} working={working} />
+              ))}
+            </ul>
+          ) : (
+            <div key={i} className={`agent-bubble${g.live ? ' streaming' : ''}`}>
+              <RichText text={g.text} me={me?.username} />
+              {g.live && <span className="agent-caret" aria-hidden="true" />}
+            </div>
+          ),
         )}
         {item.sources?.length > 0 && (
           <ul className="agent-sources" aria-label="Fontes">
