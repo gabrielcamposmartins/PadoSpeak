@@ -1,5 +1,11 @@
 <!-- Notas de atualização mostradas no app (botão "!" no Início). A versão mais nova fica no topo. -->
 
+## 1.23.0 — 08/12/2026
+
+### Novidades
+- **Ditado**: nas caixas de texto das conversas, o botão de microfone transcreve o que você falar (até 4 minutos) e põe o texto na caixa para você revisar antes de enviar.
+- **Transcrever áudios**: as mensagens de voz e os arquivos de áudio ganharam o botão “Transcrever”, que mostra o texto do áudio logo abaixo dele.
+
 ## 1.22.0 — 06/12/2026
 
 ### Correções
