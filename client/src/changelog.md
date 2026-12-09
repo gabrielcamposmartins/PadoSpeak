@@ -1,5 +1,15 @@
 <!-- Notas de atualização mostradas no app (botão "!" no Início). A versão mais nova fica no topo. -->
 
+## 1.24.0 — 09/12/2026
+
+### Novidades
+- **Android Auto**: o app do Android agora funciona no carro, com telas simples para as conversas (ouvir e responder por voz), as ligações, os canais de voz dos servidores e as chamadas recebidas. As mensagens que chegam podem ser lidas em voz alta enquanto você dirige (Configurações → Notificações → “No carro (Android Auto)”). Como o app não vem da Play Store, ative “Fontes desconhecidas” nas configurações de desenvolvedor do Android Auto.
+- **Dirigindo**: com o celular no carro, o seu status mostra “Dirigindo”, com o nome do carro e a velocidade, como o “Jogando”. Dá para desligar ou escolher o nome do carro nas mesmas configurações.
+
+### Correções
+- **Notificações no Android**: ao abrir o app depois de um tempo, as mensagens que chegaram enquanto ele estava parado não viram mais uma notificação cada.
+- **Chamadas no Android**: atendendo pela tela bloqueada, o som e o microfone continuam funcionando quando a tela apaga.
+
 ## 1.23.0 — 08/12/2026
 
 ### Novidades
