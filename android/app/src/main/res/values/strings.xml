@@ -26,6 +26,7 @@
     <string name="me">Você</string>
     <string name="reply">Responder</string>
     <string name="reply_hint">Mensagem</string>
+    <string name="mark_read">Marcar como lida</string>
     <string name="reply_failed">Não deu para enviar a resposta. Abra o PadoSpeak e tente de novo.</string>
     <string name="ring_text">Chamada de voz do PadoSpeak</string>
     <string name="ring_group">Chamou você para a chamada do grupo</string>

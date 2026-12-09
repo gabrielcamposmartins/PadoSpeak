@@ -14739,6 +14739,109 @@ html.framed .profile-bar > .agent-top {
 .agent-top-btn.icon {
   padding: 3px 7px;
 }
+/* histórico da conversa por voz: o botão (com a setinha) e o painel recolhível embaixo da barra */
+.agent-top-btn.hist {
+  gap: 2px;
+}
+.agent-top-btn .hist-chev {
+  transition: transform 0.15s ease;
+}
+.agent-top-btn.hist.on .hist-chev {
+  transform: rotate(180deg);
+}
+.agent-hist {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+  padding: 8px 10px;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--panel, #fff) 55%, transparent);
+  border: 1px solid var(--glass-border);
+  animation: agent-top-in 0.15s ease-out;
+  min-width: 0;
+}
+.agent-hist-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.agent-hist-head select {
+  font: inherit;
+  font-weight: 400;
+  max-width: 50%;
+  padding: 1px 6px;
+  border-radius: 8px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass);
+  color: inherit;
+}
+.agent-hist-empty {
+  font-size: 12px;
+  opacity: 0.8;
+}
+.agent-hist-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.agent-hist-list li {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-left: 8px;
+  border-left: 2px solid color-mix(in srgb, #7b5cf0 45%, transparent);
+  min-width: 0;
+}
+.agent-hist-list li.fail {
+  border-left-color: var(--danger-ink, #c0392b);
+}
+.agent-hist-q {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  min-width: 0;
+}
+.agent-hist-q time {
+  flex: none;
+  font-size: 11px;
+  opacity: 0.7;
+  font-variant-numeric: tabular-nums;
+}
+.agent-hist-q span {
+  font-style: italic;
+  overflow-wrap: anywhere;
+}
+.agent-hist-a {
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.agent-hist-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.agent-hist-tool {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 7px;
+  font-size: 11px;
+  line-height: 17px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, #2e9d4a 40%, transparent);
+  color: inherit;
+}
+.agent-hist-tool.fail {
+  border-color: color-mix(in srgb, var(--danger-ink, #c0392b) 50%, transparent);
+  color: var(--danger-ink, #c0392b);
+}
 .agent-vol.open .agent-top-btn.icon {
   border-color: #7b5cf0;
 }

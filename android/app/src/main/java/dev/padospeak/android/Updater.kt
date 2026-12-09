@@ -91,7 +91,8 @@ object Updater {
     /** Instala o APK guardado se agora é uma boa hora: sem chamada e com o app fora da tela. */
     fun installWhenIdle(ctx: Context) {
         val apk = ready ?: return
-        if (installing || Bridge.inCall || Bridge.visible()) return
+        // no carro (Android Auto) também não: instalar fecha a tela do carro no meio do caminho
+        if (installing || Bridge.inCall || Bridge.visible() || dev.padospeak.android.car.CarHub.connected) return
         installing = true
         val app = ctx.applicationContext
         io.execute {

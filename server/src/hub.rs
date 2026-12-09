@@ -301,6 +301,31 @@ const FX_GAP_MS: i64 = 700;
 const FX_SAME_MS: i64 = 2500;
 const FX_FULL_MS: i64 = 8000;
 
+/// "Dirigindo Onix 62 km/h" (app do Android no carro): nome curto do carro e velocidade, ambos opcionais.
+fn driving_activity(a: &serde_json::Map<String, Value>) -> Value {
+    let name: String = a
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(40)
+        .collect();
+    let speed = a.get("speed").and_then(Value::as_f64).filter(|s| s.is_finite() && *s >= 0.0).map(|s| s.min(400.0).round() as i64);
+    let since = a.get("since").and_then(Value::as_i64).filter(|t| *t > 0 && *t <= crate::now_ms()).unwrap_or_else(crate::now_ms);
+    let mut v = json!({ "type": "driving", "since": since });
+    if !name.is_empty() {
+        v["name"] = json!(name);
+    }
+    if let Some(s) = speed {
+        v["speed"] = json!(s);
+    }
+    v
+}
+
 /// Nome de efeito aceito (o app decide o que desenhar: efeitos novos não precisam do servidor).
 fn valid_fx(kind: &str) -> bool {
     (1..=24).contains(&kind.len()) && kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
@@ -2045,8 +2070,10 @@ impl Hub {
             }
 
             // O app do Windows conta o jogo em foco: { activity: { type: "playing", name } | null }.
+            // O app do Android no carro (Android Auto): { type: "driving", name?: "Onix", speed?: km/h }.
             "activity:set" => {
                 let activity = match d.get("activity") {
+                    Some(Value::Object(a)) if a.get("type").and_then(Value::as_str) == Some("driving") => Some(driving_activity(a)),
                     Some(Value::Object(a)) => {
                         let name: String = a
                             .get("name")
@@ -3346,6 +3373,18 @@ mod tests {
         assert_eq!(msg["d"]["activity"], Value::Null);
         hub.set_activity("ana", "c1", None);
         assert!(bia.try_recv().is_err());
+    }
+
+    #[test]
+    fn atividade_dirigindo() {
+        let a = json!({ "type": "driving", "name": "  Onix\u{7} Plus ", "speed": 61.6, "since": 5 });
+        let v = driving_activity(a.as_object().unwrap());
+        assert_eq!(v, json!({ "type": "driving", "name": "Onix Plus", "speed": 62, "since": 5 }));
+        // Sem carro conhecido e velocidade estranha: só "Dirigindo".
+        let v = driving_activity(json!({ "type": "driving", "speed": -3 }).as_object().unwrap());
+        assert_eq!(v["type"], "driving");
+        assert!(v.get("name").is_none() && v.get("speed").is_none());
+        assert_eq!(driving_activity(json!({ "speed": 9999 }).as_object().unwrap())["speed"], 400);
     }
 
     #[test]

@@ -147,6 +147,13 @@ export function initAndroid({ connRegistry, openFromUrl, useStore, networkChange
     const ok = target ? await target.store.getState().sendMessage(target.channelId, text) : false;
     androidPost('replied', { url: d.url, ok: Boolean(ok), text });
   });
+  // "Marcar como lida" da notificação (o Android Auto manda depois de ler a mensagem em voz alta).
+  onAndroid('markRead', (d) => {
+    const target = d.url ? targetOf(connRegistry, d.url) : null;
+    if (!target) return;
+    target.store.setState((s) => ({ unread: { ...s.unread, [target.channelId]: 0 } }));
+    target.store.getState().markRead(target.channelId);
+  });
   // Rede voltou ou mudou (Wi-Fi ↔ dados): reconecta já.
   onAndroid('online', () => networkChanged());
 

@@ -126,6 +126,21 @@ export function parsePoll(content) {
 /** Aviso de chamada 1 a 1 não atendida (o servidor grava como mensagem de quem ligou; veja `hub::MISSED_CALL`). */
 export const MISSED_CALL = '[chamada:perdida]';
 
+/**
+ * Mensagem que chegou atrasada: o app ficou congelado em segundo plano (o Android para o app parado) e, ao voltar,
+ * recebe de uma vez tudo o que ficou represado na conexão. Essas contam como não lidas, mas não tocam nem viram
+ * notificação uma a uma. Também segura uma rajada: mais de 4 avisos de mensagem em 5 s, o resto fica quieto.
+ */
+const LATE_MS = 90_000;
+let burst = [];
+export function lateMessage(m, serverOffset = 0) {
+  if (m?.createdAt && Date.now() + (serverOffset || 0) - m.createdAt > LATE_MS) return true;
+  const now = Date.now();
+  burst = burst.filter((t) => now - t < 5000);
+  burst.push(now);
+  return burst.length > 4;
+}
+
 export function messageSummary(content) {
   if (content === MISSED_CALL) return { verb: 'ligou (chamada não atendida)', text: '' };
   const poll = parsePoll(content);
@@ -242,7 +257,7 @@ const rolesLoading = new Set();
 const SEEN_GAMES_MAX = 40;
 export function setMyActivity(activity) {
   myActivity = activity;
-  if (activity?.name) rememberGame(activity.name);
+  if (activity?.name && activity.type !== 'driving') rememberGame(activity.name);
   for (const c of connRegistry.values()) c.getState()._sendActivity();
 }
 /** Guarda o jogo detectado (o mais recente primeiro). */
@@ -1084,7 +1099,7 @@ export function createConnStore({ key, kind, base, primary = false }) {
             unread: counts ? { ...st.unread, [m.channelId]: (st.unread[m.channelId] || 0) + 1 } : st.unread,
             lastUnread: counts ? { ...st.lastUnread, [m.channelId]: m } : st.lastUnread,
           }));
-          if (!viewing && m.author.id !== s.me?.id) {
+          if (!viewing && m.author.id !== s.me?.id && !lateMessage(m, s.serverOffset)) {
             alertSound('message');
             notify(messageNotice(m.author, m.content), 'presence', m.author, `/?dm=${m.channelId}`);
           }
@@ -1102,6 +1117,7 @@ export function createConnStore({ key, kind, base, primary = false }) {
             const ch = s.guildData[guildId]?.channels.find((c) => c.id === m.channelId);
             const where = ch ? `#${ch.name}` : s.guilds.find((g) => g.id === guildId)?.name || 'um servidor';
             bumpAlert(m.channelId, guildId);
+            if (lateMessage(m, s.serverOffset)) return;
             alertSound('message');
             notify(
               mentioned
@@ -1292,28 +1308,35 @@ export function createConnStore({ key, kind, base, primary = false }) {
         playSpeech(`${baseUrl}/api/agent/voice/speech/${encodeURIComponent(id)}`, { token, volume: p.agentVoiceVolume ?? 1 });
       });
       rt.on('agent:done', () => primary && ui().setState((st) => ({ agentDone: (st.agentDone || 0) + 1, agentLive: null })));
-      // a resposta em partes: cada pedaço continua o texto da mesma volta (`at`: onde ele começa)
-      rt.on('agent:delta', ({ round, at, d } = {}) => {
+      // a resposta em partes: cada pedaço continua o texto (ou o raciocínio, `agent:think`) da mesma volta (`at`: onde
+      // ele começa)
+      const liveMerge = (field) => ({ round, at, d } = {}) => {
         if (!primary || typeof d !== 'string') return;
         ui().setState((st) => {
           const cur = st.agentLive;
           if (cur && cur.round === round) {
-            const len = cur.text.length;
-            if (at === len) return { agentLive: { round, text: cur.text + d } };
-            if (at < len) return at + d.length > len ? { agentLive: { round, text: cur.text + d.slice(len - at) } } : {};
+            const old = cur[field] || '';
+            const len = old.length;
+            if (at === len) return { agentLive: { ...cur, [field]: old + d } };
+            if (at < len) return at + d.length > len ? { agentLive: { ...cur, [field]: old + d.slice(len - at) } } : {};
             // faltou um pedaço: o balão busca o texto inteiro
             return { agentStepTick: (st.agentStepTick || 0) + 1 };
           }
-          if (at === 0) return { agentLive: { round, text: d } };
+          if (at === 0) return { agentLive: { round, text: '', thinking: '', [field]: d } };
           return { agentStepTick: (st.agentStepTick || 0) + 1 };
         });
-      });
+      };
+      rt.on('agent:delta', liveMerge('text'));
+      rt.on('agent:think', liveMerge('thinking'));
       rt.on('agent:step', () => primary && ui().setState((st) => ({ agentStepTick: (st.agentStepTick || 0) + 1 })));
       rt.on('agent:action', (a) => {
         if (primary && a?.type === 'appearance' && a.patch) ui().getState().setAppearance(a.patch);
-        // "ligue para o fulano": só a aba que fez o pedido liga (sem a aba, a que está à vista)
+        // "ligue para o fulano": quem pediu numa chamada (o canal de voz do servidor) liga do aparelho que está nela, que
+        // sai de lá; senão, só a aba que fez o pedido liga (sem a aba, a que está à vista)
         if (primary && a?.type === 'call' && a.userId) {
-          if (a.tab ? a.tab !== TAB_ID : document.visibilityState !== 'visible') return;
+          if (a.inCall) {
+            if (activeVoiceConn().getState().voice?.channelId !== a.inCall) return;
+          } else if (a.tab ? a.tab !== TAB_ID : document.visibilityState !== 'visible') return;
           window.dispatchEvent(new CustomEvent('agent-call-started'));
           get()
             .callUser(a.userId)

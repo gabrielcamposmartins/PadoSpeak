@@ -44,8 +44,12 @@ export function usePresence(userId) {
   });
 }
 
-/** "Jogando Counter-Strike 2" (o app do Windows conta o jogo em foco), ou null. */
-export const gameText = (activity) => (activity?.name ? `Jogando ${activity.name}` : null);
+/** "Dirigindo Onix 62 km/h" (app do Android no carro): o nome do carro e a velocidade, quando o carro conta. */
+export const drivingText = (a) => ['Dirigindo', a.name, Number.isFinite(a.speed) ? `${a.speed} km/h` : null].filter(Boolean).join(' ');
+
+/** "Jogando Counter-Strike 2" (o app do Windows conta o jogo em foco), "Dirigindo …" (Android Auto), ou null. */
+export const gameText = (activity) =>
+  activity?.type === 'driving' ? drivingText(activity) : activity?.name ? `Jogando ${activity.name}` : null;
 
 export function useGame(userId) {
   const useC = useConn();

@@ -12,6 +12,7 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import dev.padospeak.android.car.CarHub
 import org.json.JSONObject
 
 /**
@@ -46,6 +47,7 @@ object Bridge {
 
     fun init(ctx: Context) {
         app = ctx.applicationContext
+        CarHub.init(app)
     }
 
     private fun activity(): MainActivity? = MainActivity.current?.get()
@@ -104,9 +106,12 @@ object Bridge {
                     send("open", it)
                 }
                 activity()?.onPageReady()
+                CarHub.onPageReady()
             }
-            "notify" -> if (!visible()) {
-                Notifier.message(app, m.optString("title"), m.optString("body"), m.optString("url"), m.optString("tag"))
+            "notify" -> {
+                if (!visible()) Notifier.message(app, m.optString("title"), m.optString("body"), m.optString("url"), m.optString("tag"))
+                // no carro (Android Auto): lida em voz alta
+                CarHub.onMessage(m.optString("title"), m.optString("body"))
             }
             "ring" -> {
                 val dm = if (m.isNull("dmId")) "" else m.optString("dmId")
@@ -118,6 +123,7 @@ object Bridge {
                     ringing = Triple(dm, m.optString("name"), m.optBoolean("group"))
                     if (!visible()) Notifier.ring(app, dm, m.optString("name"), m.optBoolean("group"))
                 }
+                CarHub.ringChanged()
             }
             "call" -> onCallState(m.optBoolean("active"), m.optBoolean("camera"), m.optString("text").ifEmpty { null })
             "session" -> {
@@ -138,6 +144,7 @@ object Bridge {
             "nudge" -> if (!visible()) Notifier.nudge(app, m.optString("name"), m.optString("url"))
             "status" -> sendStatus()
             "fix" -> activity()?.fix(m.optString("what"))
+            else -> CarHub.handle(m.optString("type"), m)
         }
     }
 
@@ -194,6 +201,7 @@ object Bridge {
         }
         val changed = inCall != active
         inCall = active
+        if (changed) PageView.refresh()
         if (changed) activity()?.onCallChanged(active)
         // Acabou a chamada com o app fora da tela: hora boa para instalar uma atualização que estava esperando.
         if (changed && !active) Updater.installWhenIdle(app)

@@ -313,8 +313,16 @@ fn error_detail(v: &Value) -> String {
     s.unwrap_or_default().chars().take(400).collect()
 }
 
-/// Para onde vão os pedaços do texto da resposta enquanto ela é gerada (o balão do assistente mostra na hora).
+/// Para onde vão os pedaços do texto da resposta enquanto ela é gerada (o balão do assistente mostra na hora). Um
+/// pedaço que começa com `THINK` é do raciocínio (o resumo do pensamento), não da resposta.
 pub type TextSink = tokio::sync::mpsc::UnboundedSender<String>;
+pub const THINK: char = '\u{1}';
+
+fn send_thinking(sink: Option<&TextSink>, t: &str) {
+    if let (Some(s), false) = (sink, t.is_empty()) {
+        let _ = s.send(format!("{THINK}{t}"));
+    }
+}
 
 /// O que mostrar quando a API respondeu com erro (`status`), com o motivo que ela deu.
 fn fail_status(using: &Resolved, status: u16, detail: String) -> Failure {
@@ -407,6 +415,12 @@ async fn provider_request(http: &reqwest::Client, using: &Resolved, body: &Value
             let mut body = body.clone();
             if let Some(m) = body.get_mut("messages").and_then(Value::as_array_mut) {
                 *m = for_anthropic(m);
+            }
+            // o Haiku não tem a troca de modelo do servidor numa recusa (`fallbacks` só atrapalha)
+            if using.model.starts_with("claude-haiku") {
+                if let Some(o) = body.as_object_mut() {
+                    o.remove("fallbacks");
+                }
             }
             if stream {
                 body["stream"] = json!(true);
@@ -591,7 +605,11 @@ impl AnthropicStream {
                         }
                     }
                     "input_json_delta" => self.json[i].push_str(d["partial_json"].as_str().unwrap_or_default()),
-                    "thinking_delta" => add(b, "thinking", d["thinking"].as_str().unwrap_or_default()),
+                    "thinking_delta" => {
+                        let t = d["thinking"].as_str().unwrap_or_default();
+                        add(b, "thinking", t);
+                        send_thinking(sink, t);
+                    }
                     "signature_delta" => b["signature"] = d["signature"].clone(),
                     "citations_delta" => {
                         if !b["citations"].is_array() {
@@ -611,6 +629,10 @@ impl AnthropicStream {
                 }
             }
             "message_delta" => {
+                // o contêiner da execução de código (a pesquisa com filtro dinâmico) para os próximos passos
+                if ev["delta"]["container"].is_object() {
+                    self.message["container"] = ev["delta"]["container"].clone();
+                }
                 if let Some(s) = ev["delta"]["stop_reason"].as_str() {
                     self.stop = Some(s.to_string());
                 }
@@ -653,6 +675,9 @@ impl AnthropicStream {
         if let Some(m) = self.message["model"].as_str() {
             v["model"] = json!(m);
         }
+        if self.message["container"].is_object() {
+            v["container"] = self.message["container"].clone();
+        }
         Ok(v)
     }
 }
@@ -668,6 +693,8 @@ pub struct OpenAiStream {
     finish: Option<String>,
     usage: Value,
     shown: usize,
+    /// Quanto do `<think>…</think>` já foi mandado como pensamento.
+    thought: usize,
     error: Option<String>,
 }
 
@@ -699,6 +726,14 @@ impl OpenAiStream {
         let d = if c["delta"].is_object() { &c["delta"] } else { &c["message"] };
         if let Some(t) = d["content"].as_str().filter(|t| !t.is_empty()) {
             self.content.push_str(t);
+            // o raciocínio que o modelo escreve entre <think> e </think> vai como pensamento
+            if let Some(inner) = self.content.trim_start().strip_prefix("<think>") {
+                let inner = inner.split("</think>").next().unwrap_or_default();
+                if inner.len() > self.thought && inner.is_char_boundary(self.thought) {
+                    send_thinking(sink, &inner[self.thought..]);
+                    self.thought = inner.len();
+                }
+            }
             if let Some(part) = shown_part(&self.content) {
                 if part.len() > self.shown {
                     if let Some(s) = sink {
@@ -710,6 +745,7 @@ impl OpenAiStream {
         }
         if let Some(r) = d["reasoning_content"].as_str().or_else(|| d["reasoning"].as_str()) {
             self.reasoning.push_str(r);
+            send_thinking(sink, r);
         }
         for tc in d["tool_calls"].as_array().into_iter().flatten() {
             let id = tc["id"].as_str().filter(|i| !i.is_empty());
@@ -1065,7 +1101,8 @@ pub fn from_openai(res: &Value, provider: &str) -> Value {
     };
     let (text, think) = strip_think(&raw);
     let reasoning = msg["reasoning_content"].as_str().or_else(|| msg["reasoning"].as_str()).map(str::to_string).unwrap_or(think);
-    if !reasoning.trim().is_empty() && preset(provider).is_some_and(|p| p.echo_reasoning) {
+    // guardado sempre (a conversa mostra o raciocínio); só volta ao provedor que pede (`echo_reasoning`, em `to_openai`)
+    if !reasoning.trim().is_empty() {
         content.push(json!({ "type": "oa_reasoning", "provider": provider, "text": reasoning }));
     }
     if !text.is_empty() {
@@ -1262,7 +1299,10 @@ mod tests {
         let res = json!({ "choices": [{ "finish_reason": "stop", "message": { "content": "<think>a</think>\n\nOlá!" } }] });
         let v = from_openai(&res, "groq");
         assert_eq!(v["stop_reason"], "end_turn");
-        assert_eq!(v["content"], json!([{ "type": "text", "text": "Olá!" }]));
+        // o pensamento fica guardado à parte (a conversa mostra), fora do texto
+        assert_eq!(v["content"], json!([{ "type": "oa_reasoning", "provider": "groq", "text": "a" }, { "type": "text", "text": "Olá!" }]));
+        let back = to_openai(&json!({ "model": "m", "messages": [{ "role": "user", "content": "oi" }, { "role": "assistant", "content": v["content"] }] }), "groq");
+        assert!(back["messages"][1].get("reasoning_content").is_none(), "e não volta a um provedor que não pede");
         let cut = from_openai(&json!({ "choices": [{ "finish_reason": "length", "message": { "content": "meio" } }] }), "openai");
         assert_eq!(cut["stop_reason"], "max_tokens");
     }
@@ -1350,11 +1390,15 @@ data: [DONE]
         assert_eq!(v["content"][2]["input"], json!({ "text": "oi" }));
         assert_eq!(v["usage"]["input_tokens"], 50);
         assert_eq!(v["usage"]["output_tokens"], 30);
-        let mut got = String::new();
+        let (mut got, mut thought) = (String::new(), String::new());
         while let Ok(t) = rx.try_recv() {
-            got.push_str(&t);
+            match t.strip_prefix(THINK) {
+                Some(r) => thought.push_str(r),
+                None => got.push_str(&t),
+            }
         }
         assert_eq!(got, "Vou mandar.");
+        assert_eq!(thought, "hmm", "o raciocínio vai à parte, marcado");
         let mut cut = AnthropicStream::default();
         cut.feed(&evs[0], None);
         assert!(cut.finish().is_err(), "sem o fim, é erro");
@@ -1383,14 +1427,19 @@ Olá" } }] }),
         }
         let v = from_openai(&s.finish().unwrap(), LOCAL);
         assert_eq!(v["stop_reason"], "tool_use");
-        assert_eq!(v["content"][0], json!({ "type": "text", "text": "Olá, tudo bem?" }));
-        assert_eq!(v["content"][1]["input"], json!({ "text": "a" }));
+        assert_eq!(v["content"][0], json!({ "type": "oa_reasoning", "provider": LOCAL, "text": "pensando" }));
+        assert_eq!(v["content"][1], json!({ "type": "text", "text": "Olá, tudo bem?" }));
+        assert_eq!(v["content"][2]["input"], json!({ "text": "a" }));
         assert_eq!(v["usage"]["input_tokens"], 100);
-        let mut got = String::new();
+        let (mut got, mut thought) = (String::new(), String::new());
         while let Ok(t) = rx.try_recv() {
-            got.push_str(&t);
+            match t.strip_prefix(THINK) {
+                Some(r) => thought.push_str(r),
+                None => got.push_str(&t),
+            }
         }
-        assert_eq!(got, "Olá, tudo bem?", "o raciocínio entre <think> não aparece");
+        assert_eq!(got, "Olá, tudo bem?", "o raciocínio entre <think> não aparece no texto");
+        assert_eq!(thought, "pensando", "ele vai como pensamento");
         let mut cut = OpenAiStream::default();
         cut.feed(&chunks[2], None);
         assert!(cut.finish().is_err());

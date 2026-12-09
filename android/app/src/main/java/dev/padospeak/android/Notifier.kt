@@ -13,6 +13,11 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.Person
 import androidx.core.app.RemoteInput
+import androidx.car.app.notification.CarAppExtender
+import androidx.car.app.notification.CarPendingIntent
+import android.content.ComponentName
+import dev.padospeak.android.car.PadoCarService
+import dev.padospeak.android.car.PadoSession
 
 /**
  * Notificações do sistema: mensagens (em forma de conversa, com vibração e "Responder"), chamada recebida (tela
@@ -126,7 +131,25 @@ object Notifier {
         val lines = history.getOrPut(key) { mutableListOf() }
         lines += Line(title.ifEmpty { ctx.getString(R.string.app_name) }, body, System.currentTimeMillis(), false)
         while (lines.size > 8) lines.removeAt(0)
-        showConversation(ctx, key, url, alert = true)
+        showConversation(ctx, key, url, alert = shouldAlert(key))
+    }
+
+    private val alertedAt = HashMap<String, Long>()
+    private val recentAlerts = ArrayDeque<Long>()
+
+    /**
+     * Toca e vibra só uma vez por rajada: a mesma conversa no máximo a cada 3 s e, no total, 4 avisos a cada 5 s
+     * (o app que volta de um tempo congelado recebe várias mensagens de uma vez). As outras só atualizam a notificação.
+     */
+    private fun shouldAlert(key: String): Boolean {
+        val now = System.currentTimeMillis()
+        while (recentAlerts.isNotEmpty() && now - recentAlerts.first() > 5000) recentAlerts.removeFirst()
+        val quiet = now - (alertedAt[key] ?: 0L) < 3000 || recentAlerts.size >= 4
+        if (!quiet) {
+            alertedAt[key] = now
+            recentAlerts.addLast(now)
+        }
+        return !quiet
     }
 
     private fun showConversation(ctx: Context, key: String, url: String, alert: Boolean) {
@@ -156,6 +179,20 @@ object Notifier {
             .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
             .setShowsUserInterface(false)
             .build()
+        // Android Auto só lê e responde as mensagens no carro com "Marcar como lida" (invisível no celular).
+        val read = PendingIntent.getBroadcast(
+            ctx,
+            id + 1,
+            Intent(ctx, CallActionReceiver::class.java)
+                .setAction(CallActionReceiver.ACTION_READ)
+                .putExtra(MainActivity.EXTRA_URL, target)
+                .putExtra(CallActionReceiver.EXTRA_KEY, key),
+            IMMUTABLE,
+        )
+        val readAction = NotificationCompat.Action.Builder(0, ctx.getString(R.string.mark_read), read)
+            .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_MARK_AS_READ)
+            .setShowsUserInterface(false)
+            .build()
         val n = NotificationCompat.Builder(ctx, CH_MESSAGES)
             .setSmallIcon(R.drawable.ic_notification)
             .setColor(COLOR)
@@ -165,9 +202,11 @@ object Notifier {
             .setVibrate(VIBRATE_MESSAGE)
             .setDefaults(NotificationCompat.DEFAULT_SOUND or NotificationCompat.DEFAULT_LIGHTS)
             .setOnlyAlertOnce(!alert)
+            .setSilent(!alert)
             .setAutoCancel(true)
             .setContentIntent(openIntent(ctx, target, id))
             .addAction(replyAction)
+            .addInvisibleAction(readAction)
             .build()
         post(ctx, id, n)
         if (alert) wakeScreen(ctx)
@@ -210,6 +249,8 @@ object Notifier {
             .setContentIntent(openIntent(ctx, "/?dm=$enc", RING_ID + 10, ring = true))
             // Tela apagada ou bloqueada: abre a chamada em tela cheia, como as outras ligações.
             .setFullScreenIntent(openIntent(ctx, "/?dm=$enc", RING_ID + 30, ring = true), true)
+            // No carro (Android Auto): aviso por cima da tela do carro com Atender e Recusar.
+            .extend(carRing(ctx, who, group))
             .build()
         // Toque e vibração repetem até atender, recusar ou parar de tocar.
         n.flags = n.flags or Notification.FLAG_INSISTENT
@@ -217,6 +258,29 @@ object Notifier {
     }
 
     fun cancelRing(ctx: Context) = NotificationManagerCompat.from(ctx).cancel(RING_ID)
+
+    private fun carRing(ctx: Context, who: String, group: Boolean): CarAppExtender {
+        fun car(action: String, code: Int) = CarPendingIntent.getCarApp(
+            ctx,
+            code,
+            Intent(action).setComponent(ComponentName(ctx, PadoCarService::class.java)),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        return CarAppExtender.Builder()
+            .setContentTitle(who)
+            .setContentText(ctx.getString(if (group) R.string.ring_group else R.string.ring_text))
+            .setSmallIcon(R.drawable.ic_notification)
+            .setImportance(NotificationManagerCompat.IMPORTANCE_HIGH)
+            .addAction(R.drawable.ic_car_call, ctx.getString(R.string.ring_answer), car(PadoSession.ACTION_ANSWER, RING_ID + 40))
+            .addAction(R.drawable.ic_car_hangup, ctx.getString(R.string.ring_decline), car(PadoSession.ACTION_DECLINE, RING_ID + 41))
+            .build()
+    }
+
+    /** "Marcar como lida" (o carro mandou, depois de ler a mensagem em voz alta): sai da central. */
+    fun markRead(ctx: Context, key: String) {
+        history.remove(key)
+        NotificationManagerCompat.from(ctx).cancel(idOf(key))
+    }
 
     /** Voltou para o app: as notificações de mensagem já vistas saem da central (a da chamada fica). */
     fun clearMessages(ctx: Context) {

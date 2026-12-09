@@ -183,9 +183,49 @@
   min-width: 0;
 }
 .agent-scope span {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.agent-scope.off {
+  border-style: dashed;
+}
+/* o X no canto: tira do pedido o que está na tela (volta ao mudar de página) */
+.agent-scope-x {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  margin-right: -5px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.agent-scope-x:hover,
+.agent-scope-x:focus-visible {
+  background: color-mix(in srgb, var(--muted) 18%, transparent);
+  color: var(--text);
+}
+.agent-scope-btn {
+  flex: none;
+  margin-right: -4px;
+  padding: 1px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.agent-scope-btn:hover {
+  background: color-mix(in srgb, var(--muted) 14%, transparent);
 }
 .agent-title {
   display: flex;
@@ -1212,6 +1252,79 @@
   background: transparent;
   color: var(--muted);
 }
+/* ---------- o raciocínio: uma linha do tempo (diferente das pílulas das ferramentas) ---------- */
+.agent-think {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.agent-think-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 2px 4px 2px 2px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-style: italic;
+  cursor: pointer;
+}
+.agent-think.pondering .agent-think-head {
+  cursor: default;
+  color: #7b5cf0;
+}
+.agent-think.pondering .agent-think-head svg {
+  animation: agent-think-pulse 1.4s ease-in-out infinite;
+}
+.agent-think-head:hover span {
+  text-decoration: underline;
+}
+.agent-think.pondering .agent-think-head:hover span {
+  text-decoration: none;
+}
+.agent-think-chev {
+  transition: transform 0.15s ease;
+}
+.agent-think.open .agent-think-chev {
+  transform: rotate(180deg);
+}
+.agent-think-steps {
+  list-style: none;
+  margin: 2px 0 0 8px;
+  padding: 0 0 0 12px;
+  border-left: 2px dotted color-mix(in srgb, #7b5cf0 45%, var(--line));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.agent-think-steps li {
+  position: relative;
+  min-width: 0;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+/* um ponto em cada passo, sobre a linha */
+.agent-think-steps li::before {
+  content: '';
+  position: absolute;
+  left: -17px;
+  top: 0.45em;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--bg, var(--panel, #fff));
+  border: 2px solid color-mix(in srgb, #7b5cf0 55%, var(--line));
+}
+.agent-think-steps li.now::before {
+  background: #7b5cf0;
+  animation: agent-think-pulse 1.4s ease-in-out infinite;
+}
+@keyframes agent-think-pulse {
+  50% { opacity: 0.35; }
+}
+
 /* o texto chegando: um cursor piscando no fim */
 .agent-caret {
   display: inline-block;

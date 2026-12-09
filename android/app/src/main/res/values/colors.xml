@@ -5,4 +5,9 @@
     <color name="bar_bottom">#0A63B8</color>
     <color name="launch_bg">#0A63B8</color>
     <color name="icon_bg">#D93F3A</color>
+    <!-- Android Auto: as cores do tema do app (Aero; o escuro é o "Aero noturno") -->
+    <color name="car_primary">#1A8FD6</color>
+    <color name="car_primary_dark">#7FD0FF</color>
+    <color name="car_secondary">#3C9C15</color>
+    <color name="car_secondary_dark">#82DA4D</color>
 </resources>

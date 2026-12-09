@@ -2,6 +2,7 @@
 // os avisos viram notificações do Windows e uma chamada recebida traz a janela de volta.
 import { isTauri, isAndroidApp } from './env.js';
 import { androidPost, androidVisible } from './android.js';
+import { carConnected } from './car.js';
 import { plain } from './text.js';
 
 const appWindow = () => import('@tauri-apps/api/window').then((m) => m.getCurrentWindow());
@@ -44,7 +45,8 @@ export async function systemNotify(text, user, url) {
   if (name && body.startsWith(`${name} diz: `)) body = body.slice(name.length + 6);
   // App do Android: notificação do sistema com o app fora da tela (o app confere de novo antes de mostrar).
   if (isAndroidApp) {
-    if (!androidVisible()) androidPost('notify', { title: name || 'PadoSpeak', body, url: url || '/', tag: url || '' });
+    // no carro o app lê a mensagem em voz alta mesmo com ele na tela do celular
+    if (!androidVisible() || carConnected()) androidPost('notify', { title: name || 'PadoSpeak', body, url: url || '/', tag: url || '' });
     return;
   }
   try {

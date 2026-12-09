@@ -54,6 +54,7 @@ pub fn router() -> Router<Arc<App>> {
         .route("/api/agent/voice/guilds/{id}", get(guild_get).put(guild_put))
         .route("/api/agent/voice/guilds/{id}/log", get(log_get).delete(log_clear))
         .route("/api/agent/voice/guilds/{id}/heard", get(heard_get))
+        .route("/api/agent/voice/guilds/{id}/history", get(history_get))
         .route("/api/agent/voice/guilds/{id}/log/{entry}", axum::routing::delete(log_remove))
         .route("/api/agent/voice/channels/{id}/pause", axum::routing::put(channel_pause))
         .route("/api/agent/voice/channels/{id}/stop-speech", post(channel_stop_speech))
@@ -507,7 +508,7 @@ async fn store_settings(app: &App, id: &str, g: &GuildVoice) -> Result<(), ApiEr
 }
 
 /// A palavra de ativação: de 2 a 24 letras (pode ter espaço, como "ei pado").
-fn clean_word(w: &str) -> Result<String, ApiError> {
+pub(crate) fn clean_word(w: &str) -> Result<String, ApiError> {
     let w = w.split_whitespace().collect::<Vec<_>>().join(" ");
     let n = w.chars().count();
     if !(2..=24).contains(&n) || !w.chars().all(|c| c.is_alphabetic() || c == ' ') {
@@ -1434,6 +1435,9 @@ pub fn spoken_title(title: &str) -> String {
     if out.is_empty() { title.to_string() } else { out }
 }
 
+/// A nota da busca (`music::search::rank`) a partir da qual o primeiro resultado tem quase todos os termos pedidos.
+const SURE_SCORE: f64 = 0.55;
+
 /// "toque <música>" falado na chamada: busca (sem LLM), põe o primeiro resultado na fila e avisa por voz a todos.
 fn play_by_voice(app: &Arc<App>, user: &User, channel: &str, guild: &str, query: String, lang: String) {
     let (app, user, channel, guild) = (app.clone(), user.clone(), channel.to_string(), guild.to_string());
@@ -1465,16 +1469,24 @@ fn play_by_voice(app: &Arc<App>, user: &User, channel: &str, guild: &str, query:
                 Some(top) => match app.music.add(&channel, &guild, &user, &top.url).await {
                     Ok(v) => {
                         tools.push(json!({ "name": "music_add", "input": json!({ "url": top.url }).to_string(), "ok": true }));
-                        // pelo link, o título vem da própria fila
-                        let title = if top.source == "link" { v["title"].as_str().unwrap_or("a música").to_string() } else { top.title.clone() };
-                        (format!("Na fila: {}.", spoken_title(&title)), "ok", None)
+                        // uma das respostas prontas (a voz já está guardada): tocando ou na fila, e se a busca achou
+                        // mesmo o que foi pedido
+                        let now = v["now"].as_bool().unwrap_or(false);
+                        let unsure = top.source != "link" && top.score < SURE_SCORE;
+                        let say = match (now, unsure) {
+                            (true, false) => "Música tocando.",
+                            (false, false) => "Música na fila.",
+                            (true, true) => "Música tocando, mas não tenho certeza se é a certa.",
+                            (false, true) => "Música na fila, mas não tenho certeza se é a certa.",
+                        };
+                        (say.to_string(), "ok", None)
                     }
                     Err(e) => {
                         tools.push(json!({ "name": "music_add", "input": json!({ "url": top.url }).to_string(), "ok": false, "error": e }));
                         ("Não consegui pôr a música agora.".to_string(), "error", Some(e))
                     }
                 },
-                None => ("Não achei essa música.".to_string(), "ok", None),
+                None => ("Não encontrei essa música.".to_string(), "ok", None),
             },
             Err(e) => {
                 tools[0]["ok"] = json!(false);
@@ -1614,6 +1626,64 @@ async fn heard_get(State(app): AppState, AuthUser(me, _): AuthUser, Path(id): Pa
         }
     }
     Ok(Json(json!({ "user": user, "entries": heard_of(&id, &who, now), "admin": admin, "people": people })))
+}
+
+/// Quantas conversas por voz o histórico da barra do assistente mostra.
+const HISTORY_KEEP: i64 = 5;
+
+/// `GET /api/agent/voice/guilds/{id}/history?user=`: as últimas conversas por voz com o assistente do servidor (o que
+/// a pessoa pediu e o que ele respondeu, os "toque …" inclusive) de quem pede. O dono do servidor também vê as dos outros
+/// (`people` lista quem tem conversas).
+async fn history_get(State(app): AppState, AuthUser(me, _): AuthUser, Path(id): Path<String>, Query(q): Query<HeardQuery>) -> ApiResult<Json<Value>> {
+    if member_perms(&app, &id, &me.id).await?.is_none() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "Servidor não encontrado"));
+    }
+    let owner_id = app.db.query_one("SELECT owner_id FROM guilds WHERE id = ?1", [id.as_str()], |r| r.get::<String>(0)).await?.unwrap_or_default();
+    let owner = owner_id == me.id;
+    let who = if q.user.is_empty() { me.id.clone() } else { q.user.clone() };
+    if who != me.id && !owner {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "Só o dono do servidor vê as conversas dos outros com o assistente"));
+    }
+    let entries = app
+        .db
+        .query_all(
+            "SELECT id, question, answer, tools, status, source, created_at FROM agent_server_log \
+             WHERE guild_id = ?1 AND user_id = ?2 AND source IN ('voice', 'music') ORDER BY created_at DESC LIMIT ?3",
+            libsql::params![id.as_str(), who.as_str(), HISTORY_KEEP],
+            |r| {
+                let tools = serde_json::from_str::<Value>(&r.get::<String>(3)?).unwrap_or_else(|_| json!([]));
+                Ok(json!({
+                    "id": r.get::<String>(0)?,
+                    "question": r.get::<String>(1)?,
+                    "answer": r.get::<String>(2)?,
+                    "tools": tools.as_array().into_iter().flatten().map(|t| json!({ "name": t["name"], "ok": t["ok"] })).collect::<Vec<_>>(),
+                    "status": r.get::<String>(4)?,
+                    "source": r.get::<String>(5)?,
+                    "at": r.get::<i64>(6)?,
+                }))
+            },
+        )
+        .await?;
+    let sql = format!("SELECT {USER_COLS} FROM users u WHERE u.id = ?1");
+    let name = |u: Option<User>, id: &str| json!({ "id": id, "displayName": u.map(|u| crate::models::plain_text(&u.display_name)).unwrap_or_else(|| "?".into()) });
+    let user = name(app.db.query_one(&sql, [who.as_str()], user_from_row).await.ok().flatten(), &who);
+    let mut people = Vec::new();
+    if owner {
+        let ids = app
+            .db
+            .query_all(
+                "SELECT user_id FROM agent_server_log WHERE guild_id = ?1 AND source IN ('voice', 'music') \
+                 GROUP BY user_id ORDER BY MAX(created_at) DESC LIMIT 30",
+                [id.as_str()],
+                |r| r.get::<String>(0),
+            )
+            .await?;
+        for uid in ids {
+            let u = app.db.query_one(&sql, [uid.as_str()], user_from_row).await.ok().flatten();
+            people.push(name(u, &uid));
+        }
+    }
+    Ok(Json(json!({ "user": user, "entries": entries, "owner": owner, "people": people })))
 }
 
 /// Cada gatilho dispara de novo só depois de um tempo (em cada canal), para uma frase repetida não virar spam.
@@ -1787,6 +1857,8 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
         Mode::Call { channel, .. } => Some(channel.clone()),
         Mode::Window => None,
     };
+    // as respostas prontas na voz do assistente (só gera as que faltam)
+    voice_models::warm(&app, &app_settings(&app).await.speaker);
     let mut word = DEFAULT_WORD.to_string();
     // na chamada: leva pedidos ao assistente (`can_ask`) e/ou toca os sons por palavra (`triggers`)
     let mut can_ask = true;
@@ -1809,10 +1881,15 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
             }
         }
     }
+    // na janela: só com a palavra de ativação, se a pessoa escolheu (como no canal de voz)
+    let mut wake_on = false;
+    if matches!(mode, Mode::Window) {
+        (wake_on, word) = agent::wake_pref(&app, &user.id).await;
+    }
     // os sons que já tocaram nesta fala (o parcial e o final repetem a mesma palavra)
     let mut fired: Vec<String> = Vec::new();
     let paused = call_channel.as_deref().and_then(|c| paused_by(&app, c));
-    if !send_json(&mut sink, json!({ "type": "ready", "word": word, "paused": paused, "ask": can_ask, "sounds": !triggers.is_empty() })).await {
+    if !send_json(&mut sink, json!({ "type": "ready", "word": word, "paused": paused, "ask": can_ask, "sounds": !triggers.is_empty(), "wake": wake_on })).await {
         return;
     }
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
@@ -2005,7 +2082,7 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
                                 expire_floor_later(&app, c);
                             }
                         }
-                        if ch.is_none() || armed_until > crate::now_ms() || woke {
+                        if (ch.is_none() && !wake_on) || armed_until > crate::now_ms() || woke {
                             let _ = send_json(&mut sink, json!({ "type": "partial", "text": text })).await;
                         }
                     }
@@ -2017,8 +2094,15 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
                         }
                         let now = crate::now_ms();
                         let command = match (ch, after_wake(&text, &word)) {
+                            // na janela com a palavra de ativação: como na chamada (só a palavra arma o próximo pedido)
+                            (None, Some(rest)) if rest.is_empty() && wake_on => {
+                                armed_until = now + ARMED_MS;
+                                let _ = send_json(&mut sink, json!({ "type": "armed" })).await;
+                                None
+                            }
                             (None, Some(rest)) if rest.is_empty() => None,
                             (None, Some(rest)) => Some(rest),
+                            (None, None) if wake_on && armed_until <= now => None,
                             (None, None) => Some(text.clone()),
                             (Some(c), Some(rest)) if rest.is_empty() => {
                                 armed_until = now + ARMED_MS;
@@ -2098,6 +2182,13 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
                     },
                     Mode::Window => {
                         stop_words = agent::stop_words_pref(&app, &user.id).await;
+                        // a palavra de ativação mudou nas configurações: vale na hora (e o app mostra)
+                        let (on, w) = agent::wake_pref(&app, &user.id).await;
+                        if on != wake_on || w != word {
+                            (wake_on, word) = (on, w);
+                            armed_until = 0;
+                            let _ = send_json(&mut sink, json!({ "type": "wake", "wake": wake_on, "word": word })).await;
+                        }
                         agent::has_access_for(&app, &user).await
                     }
                 };

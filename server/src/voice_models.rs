@@ -196,8 +196,161 @@ pub async fn open_asr(app: &App) -> Result<Asr, String> {
     Ok(Asr { tx, rx })
 }
 
-/// Gera a fala de um texto pelo caminho que houver: os pedaços de PCM (24 kHz) chegam em `rx` conforme saem.
+/// As respostas curtas que o assistente mais fala (das ações, na chamada): a voz delas fica gerada e guardada (veja
+/// `speak`), e o assistente do servidor é orientado a responder com elas quando o pedido é uma ação.
+pub const CANNED: &[&str] = &[
+    "Pronto.",
+    "Feito.",
+    "Canal criado.",
+    "Canal apagado.",
+    "Mensagem enviada.",
+    "Música tocando.",
+    "Música na fila.",
+    "Música tocando, mas não tenho certeza se é a certa.",
+    "Música na fila, mas não tenho certeza se é a certa.",
+    "Não encontrei essa música.",
+    "Não consegui pôr a música agora.",
+    "Não consegui buscar a música agora.",
+    "Música pausada.",
+    "Música retomada.",
+    "Música pulada.",
+    "Fila limpa.",
+    "Volume ajustado.",
+    "Lembrete criado.",
+    "Tarefa agendada.",
+    "Ligando.",
+    "Não consegui fazer isso agora.",
+    "Você não tem permissão para isso.",
+    "Não entendi o pedido.",
+];
+
+/// Até quantas letras uma fala vai para o cache (as respostas curtas; as longas quase nunca se repetem).
+const CACHE_CHARS: usize = 90;
+/// Quantas falas guardadas no disco, no máximo (as mais antigas saem).
+const CACHE_FILES: usize = 400;
+/// Uma fala guardada maior que isto não vale guardar (~20 s de voz).
+const CACHE_BYTES: usize = 20 * TTS_RATE as usize * 2;
+/// As vozes cujas respostas prontas já estão sendo geradas.
+static WARMING: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+
+fn cache_dir(app: &App) -> std::path::PathBuf {
+    app.data_dir.join("voz-cache")
+}
+
+/// O arquivo da fala guardada de um texto com uma voz (maiúsculas, acentos e pontuação não mudam a fala guardada).
+fn cache_file(app: &App, text: &str, speaker: &str) -> Option<std::path::PathBuf> {
+    let norm = crate::voice_agent::normalize(text);
+    if norm.is_empty() || text.chars().count() > CACHE_CHARS {
+        return None;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in format!("{speaker}|{norm}").bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(cache_dir(app).join(format!("{h:016x}.pcm")))
+}
+
+/// Guarda uma fala gerada (e apaga as mais antigas além do limite).
+async fn cache_store(dir: std::path::PathBuf, file: &std::path::Path, pcm: &[u8]) {
+    if tokio::fs::create_dir_all(&dir).await.is_err() {
+        return;
+    }
+    let tmp = file.with_extension("tmp");
+    if tokio::fs::write(&tmp, pcm).await.is_err() || tokio::fs::rename(&tmp, file).await.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return;
+    }
+    let Ok(mut rd) = tokio::fs::read_dir(&dir).await else { return };
+    let mut files = Vec::new();
+    while let Ok(Some(e)) = rd.next_entry().await {
+        if let Ok(m) = e.metadata().await {
+            files.push((m.modified().ok(), e.path()));
+        }
+    }
+    if files.len() > CACHE_FILES {
+        files.sort();
+        for (_, f) in files.iter().take(files.len() - CACHE_FILES) {
+            let _ = tokio::fs::remove_file(f).await;
+        }
+    }
+}
+
+/// Gera e guarda, em segundo plano e uma de cada vez, as respostas prontas (`CANNED`) que ainda faltam para esta voz.
+pub fn warm(app: &std::sync::Arc<App>, speaker: &str) {
+    if route(app).is_none() || !WARMING.lock().unwrap().get_or_insert_with(Default::default).insert(speaker.to_string()) {
+        return;
+    }
+    let (app, speaker) = (app.clone(), speaker.to_string());
+    tokio::spawn(async move {
+        for text in CANNED {
+            let Some(file) = cache_file(&app, text, &speaker) else { continue };
+            if tokio::fs::try_exists(&file).await.unwrap_or(false) {
+                continue;
+            }
+            let Ok(mut rx) = synth(&app, text, &speaker).await else {
+                // o servidor de modelos caiu: tenta de novo numa próxima vez
+                WARMING.lock().unwrap().get_or_insert_with(Default::default).remove(&speaker);
+                return;
+            };
+            let mut pcm = Vec::new();
+            while let Some(b) = rx.recv().await {
+                pcm.extend_from_slice(&b);
+            }
+            if pcm.len() >= 4800 && pcm.len() <= CACHE_BYTES {
+                cache_store(cache_dir(&app), &file, &pcm).await;
+            }
+        }
+    });
+}
+
+/// Gera a fala de um texto (os pedaços de PCM a 24 kHz chegam em `rx` conforme saem). Uma fala curta que já foi
+/// gerada com esta voz sai do cache, na hora e sem o servidor de modelos; uma nova fica guardada quando termina.
 pub async fn speak(app: &App, text: &str, speaker: &str) -> Result<mpsc::Receiver<Bytes>, String> {
+    let file = cache_file(app, text, speaker);
+    if let Some(f) = &file {
+        if let Ok(pcm) = tokio::fs::read(f).await {
+            let (tx, rx) = mpsc::channel::<Bytes>(64);
+            tokio::spawn(async move {
+                // em pedaços de ~100 ms, como chegam do TTS
+                for chunk in pcm.chunks(4800) {
+                    if tx.send(Bytes::copy_from_slice(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            return Ok(rx);
+        }
+    }
+    let mut inner = synth(app, text, speaker).await?;
+    let Some(file) = file else { return Ok(inner) };
+    // passa os pedaços adiante e guarda a fala inteira no fim (mesmo se quem ouvia parou antes)
+    let (tx, rx) = mpsc::channel::<Bytes>(64);
+    let (dir, min) = (cache_dir(app), text.chars().count() * 1200);
+    tokio::spawn(async move {
+        let mut pcm = Vec::new();
+        let mut open = true;
+        while let Some(b) = inner.recv().await {
+            if pcm.len() + b.len() <= CACHE_BYTES {
+                pcm.extend_from_slice(&b);
+            } else {
+                pcm.clear();
+            }
+            if open && tx.send(b).await.is_err() {
+                open = false;
+            }
+        }
+        drop(tx);
+        // curta demais para o texto: a geração parou no meio (não guarda)
+        if pcm.len() >= min.max(4800) {
+            cache_store(dir, &file, &pcm).await;
+        }
+    });
+    Ok(rx)
+}
+
+/// Gera a fala de um texto pelo caminho que houver: os pedaços de PCM (24 kHz) chegam em `rx` conforme saem.
+async fn synth(app: &App, text: &str, speaker: &str) -> Result<mpsc::Receiver<Bytes>, String> {
     let route = route(app).ok_or("o servidor de modelos de voz não está ligado")?;
     let (tx, rx) = mpsc::channel::<Bytes>(64);
     match route {

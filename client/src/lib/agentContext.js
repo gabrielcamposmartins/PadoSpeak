@@ -27,10 +27,46 @@ function place(s) {
   };
 }
 
+/** A tela de agora, numa chave (o X de "Vendo …" vale só para ela). */
+export function scopeKey(s) {
+  const { guildId, channelId } = place(s);
+  return `${pageKind(s)}|${guildId || ''}|${channelId || ''}|${s.voice?.channelId || ''}`;
+}
+
+/** A pessoa tirou do pedido o que está na tela (o X em "Vendo …"); volta ao mudar de página. */
+export function scopeHidden(s) {
+  return Boolean(s.agentScopeHidden) && s.agentScopeHidden === scopeKey(s);
+}
+
+export function hideScope(hidden) {
+  const s = useStore.getState();
+  useStore.setState({ agentScopeHidden: hidden ? scopeKey(s) : null });
+}
+
+// mudou de página (ou de chamada): o que está na tela volta a ir junto
+let lastScope = null;
+useStore.subscribe((s) => {
+  const k = scopeKey(s);
+  if (k === lastScope) return;
+  lastScope = k;
+  if (s.agentScopeHidden && s.agentScopeHidden !== k) useStore.setState({ agentScopeHidden: null });
+});
+
 /** O contexto de um pedido ao assistente. */
 export function requestContext() {
   const s = useStore.getState();
   const now = new Date();
+  if (scopeHidden(s)) {
+    return {
+      localTime: now.toLocaleString('pt-BR', { dateStyle: 'full', timeStyle: 'short' }),
+      tzOffset: -now.getTimezoneOffset(),
+      guildId: null,
+      channelId: null,
+      page: { kind: 'none' },
+      callQuality: null,
+      tab: TAB_ID,
+    };
+  }
   const call = activeVoiceConn();
   let callQuality = null;
   try {

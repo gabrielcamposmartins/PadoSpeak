@@ -59,14 +59,18 @@ pub(crate) const MAX_RESULT: usize = 24_000;
 /// Quem está com um pedido em andamento (um por vez por pessoa).
 static BUSY: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-/// Pesquisa na internet: a ferramenta da própria Anthropic (roda lá, sem nada a executar aqui). As versões
-/// com filtro dinâmico valem nos modelos novos; nos outros, a básica. `AGENT_WEB_SEARCH=off` desliga.
-const WEB_SEARCH: &str = "web_search_20260209";
+/// Pesquisa na internet: a ferramenta da própria Anthropic (roda lá, sem nada a executar aqui). A versão com
+/// filtro dinâmico vale nos modelos a partir do Claude 4.6 (o Haiku 5.5 inclusive); nos outros, a básica.
+/// `AGENT_WEB_SEARCH=off` desliga.
+const WEB_SEARCH: &str = "web_search_20260318";
 const WEB_SEARCH_BASIC: &str = "web_search_20250305";
 const WEB_SEARCH_MAX_USES: u32 = 5;
-/// Chaves (pela dica) cuja organização não liberou a pesquisa: a API recusou a ferramenta, e o assistente
-/// segue sem ela até o servidor reiniciar.
-static WEB_REFUSED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Os modelos que aceitam a versão com filtro dinâmico (pelo começo do nome).
+const WEB_DYNAMIC: [&str; 8] =
+    ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-fable-5", "claude-mythos-5", "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8"];
+/// Chave (pela dica) e modelo para os quais a API recusou a pesquisa: 1 = a versão com filtro dinâmico (tenta a
+/// básica); 2 = as duas (segue com a pesquisa do próprio app) até o servidor reiniciar.
+static WEB_REFUSED: Mutex<Option<HashMap<String, u8>>> = Mutex::new(None);
 /// Passos do servidor da Anthropic (`pause_turn`, a pesquisa no meio) que podem continuar seguidos.
 const MAX_PAUSES: usize = 4;
 
@@ -104,6 +108,7 @@ pub fn router() -> Router<Arc<App>> {
     Router::new()
         .route("/api/agent", get(state).delete(reset))
         .route("/api/agent/messages", post(send))
+        .route("/api/agent/spoken", post(spoken))
         .route("/api/agent/access", get(access))
         .route("/api/agent/confirm", post(confirm))
         // configuração (painel do administrador): fora de `/api/agent` para dar para pôr a chave antes de ligar
@@ -429,6 +434,21 @@ pub(crate) async fn stop_words_pref(app: &App, user_id: &str) -> Vec<String> {
         Some(list) => list,
         None => crate::voice_agent::default_stop_words(),
     }
+}
+
+/// A conversa por voz com o assistente pessoal só com a palavra de ativação (Configurações → Assistente): (ligado,
+/// a palavra). Desligado, cada fala vira um pedido.
+pub(crate) async fn wake_pref(app: &App, user_id: &str) -> (bool, String) {
+    let raw = app
+        .db
+        .query_one("SELECT voice_wake FROM agent_prefs WHERE user_id = ?1", [user_id], |r| r.get::<Option<String>>(0))
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    let v: Value = raw.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or(Value::Null);
+    let word = v["word"].as_str().filter(|w| !w.trim().is_empty()).unwrap_or(crate::voice_agent::DEFAULT_WORD).to_string();
+    (v["on"].as_bool().unwrap_or(false), word)
 }
 
 /// O que a pessoa escolheu para as chamadas de voz (vazio = o mesmo da conversa).
@@ -1116,6 +1136,7 @@ async fn my_view(app: &App, me: &User) -> ApiResult<Value> {
     // o servidor de modelos, para quem pode usar o do app
     let local = if app_allowed(app, me).await? { local_stored(app).await } else { None };
     let active = if keys.iter().any(|k| k.id == key_id) || (key_id == LOCAL_KEY_ID && local.is_some()) { key_id } else { String::new() };
+    let (wake_on, wake_word) = wake_pref(app, &me.id).await;
     Ok(json!({
         "keys": keys.iter().map(|k| key_view(k, k.id == active)).collect::<Vec<_>>(),
         "localKey": local.as_ref().map(|l| json!({ "id": LOCAL_KEY_ID, "label": l.label, "model": l.model })),
@@ -1132,6 +1153,7 @@ async fn my_view(app: &App, me: &User) -> ApiResult<Value> {
         "mcp": mcp_on(app, &me.id).await,
         "stopWords": stop_words_pref(app, &me.id).await,
         "stopWordsDefault": crate::voice_agent::default_stop_words(),
+        "voiceWake": { "on": wake_on, "word": wake_word },
     }))
 }
 
@@ -1161,6 +1183,15 @@ struct MyBody {
     /// As palavras que fazem o assistente parar de falar (a lista inteira; vazia = as de sempre).
     #[serde(rename = "stopWords")]
     stop_words: Option<Vec<String>>,
+    /// Conversar por voz só com a palavra de ativação: `{on, word?}`.
+    #[serde(rename = "voiceWake")]
+    voice_wake: Option<WakeBody>,
+}
+
+#[derive(Deserialize)]
+struct WakeBody {
+    on: bool,
+    word: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1250,6 +1281,19 @@ async fn save_my_settings(State(app): AppState, AuthUser(me, _): AuthUser, Json(
             .execute(
                 "INSERT INTO agent_prefs (user_id, auto) VALUES (?1, ?2) ON CONFLICT(user_id) DO UPDATE SET auto = excluded.auto",
                 libsql::params![me.id.as_str(), i64::from(on)],
+            )
+            .await?;
+    }
+    if let Some(w) = &body.voice_wake {
+        let word = match w.word.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => crate::voice_agent::clean_word(s)?,
+            None => wake_pref(&app, &me.id).await.1,
+        };
+        let saved = json!({ "on": w.on, "word": word }).to_string();
+        app.db
+            .execute(
+                "INSERT INTO agent_prefs (user_id, voice_wake) VALUES (?1, ?2) ON CONFLICT(user_id) DO UPDATE SET voice_wake = excluded.voice_wake",
+                libsql::params![me.id.as_str(), saved],
             )
             .await?;
     }
@@ -1582,7 +1626,18 @@ async fn visible(app: &App, user: &User) -> ApiResult<Value> {
                     }
                     joined = true;
                 }
-                Some("thinking") | Some("redacted_thinking") => {}
+                // o raciocínio (o resumo da Anthropic, ou o de outros provedores): a linha do tempo do pensamento
+                Some("thinking") | Some("oa_reasoning") => {
+                    let piece = b["thinking"].as_str().or_else(|| b["text"].as_str()).unwrap_or_default().trim();
+                    if !piece.is_empty() {
+                        match parts.last_mut().filter(|p| p["kind"] == "thinking") {
+                            Some(p) => p["text"] = json!(format!("{}\n\n{piece}", p["text"].as_str().unwrap_or_default())),
+                            None => parts.push(json!({ "kind": "thinking", "text": piece })),
+                        }
+                    }
+                    joined = false;
+                }
+                Some("redacted_thinking") => {}
                 Some("tool_use") | Some("server_tool_use") => {
                     let id = b["id"].as_str().unwrap_or_default();
                     let name = b["name"].as_str().unwrap_or_default();
@@ -1600,7 +1655,7 @@ async fn visible(app: &App, user: &User) -> ApiResult<Value> {
             p["text"] = json!(p["text"].as_str().unwrap_or_default().trim());
         }
         parts.retain(|p| p["kind"] != "text" || p["text"].as_str().is_some_and(|t| !t.is_empty()));
-        if text.is_empty() && actions.is_empty() {
+        if text.is_empty() && actions.is_empty() && parts.is_empty() {
             continue;
         }
         // Tudo o que o agente fez num pedido (os passos com ferramentas, a pesquisa que parou e continuou)
@@ -1619,8 +1674,8 @@ async fn visible(app: &App, user: &User) -> ApiResult<Value> {
                 }
                 if let Some(list) = prev["parts"].as_array_mut() {
                     for p in parts {
-                        // texto seguido de texto (outra volta, sem ferramenta no meio): o mesmo balão
-                        match list.last_mut().filter(|l| l["kind"] == "text" && p["kind"] == "text") {
+                        // texto seguido de texto (outra volta, sem ferramenta no meio): o mesmo balão; o mesmo com o raciocínio
+                        match list.last_mut().filter(|l| l["kind"] == p["kind"] && (p["kind"] == "text" || p["kind"] == "thinking")) {
                             Some(l) => l["text"] = json!(format!("{}\n\n{}", l["text"].as_str().unwrap_or_default(), p["text"].as_str().unwrap_or_default())),
                             None => list.push(p),
                         }
@@ -1649,7 +1704,7 @@ async fn visible(app: &App, user: &User) -> ApiResult<Value> {
     }
     let using = resolve(app, user).await?;
     let error = if busy { None } else { LAST_ERROR.lock().unwrap().as_ref().and_then(|m| m.get(&user.id).cloned()) };
-    let live = if busy { LIVE.lock().unwrap().as_ref().and_then(|m| m.get(&user.id)).map(|l| json!({ "round": l.round, "text": l.text })) } else { None };
+    let live = if busy { LIVE.lock().unwrap().as_ref().and_then(|m| m.get(&user.id)).map(|l| json!({ "round": l.round, "text": l.text, "thinking": l.thinking })) } else { None };
     let round_done = ROUND_DONE.lock().unwrap().as_ref().and_then(|m| m.get(&user.id).copied()).unwrap_or(0);
     let context = context_view(app, user, &turns, using.as_ref()).await;
     Ok(json!({
@@ -1751,6 +1806,8 @@ fn is_busy(user_id: &str) -> bool {
 struct Live {
     round: u64,
     text: String,
+    /// O resumo do raciocínio desta volta, enquanto chega.
+    thinking: String,
 }
 static LIVE: Mutex<Option<HashMap<String, Live>>> = Mutex::new(None);
 /// Cada volta com o modelo tem um número (o app junta os pedaços da mesma volta).
@@ -1774,30 +1831,43 @@ fn forward_live(app: &Arc<App>, user_id: &str, round: u64) -> (llm::TextSink, to
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let (app, uid) = (app.clone(), user_id.to_string());
     let task = tokio::spawn(async move {
-        let mut at = 0usize;
+        // o texto e o raciocínio chegam misturados (o raciocínio com `THINK` na frente): cada um com a sua posição
+        let (mut at, mut think_at) = (0usize, 0usize);
         while let Some(first) = rx.recv().await {
-            let mut d = first;
+            let (mut d, mut t) = (String::new(), String::new());
+            let mut take = |piece: String| match piece.strip_prefix(llm::THINK) {
+                Some(rest) => t.push_str(rest),
+                None => d.push_str(&piece),
+            };
+            take(first);
             let wait = tokio::time::sleep(Duration::from_millis(60));
             tokio::pin!(wait);
             loop {
                 tokio::select! {
                     _ = &mut wait => break,
                     more = rx.recv() => match more {
-                        Some(t) => d.push_str(&t),
+                        Some(piece) => take(piece),
                         None => break,
                     },
                 }
             }
             {
                 let mut m = LIVE.lock().unwrap();
-                let live = m.get_or_insert_with(HashMap::new).entry(uid.clone()).or_insert_with(|| Live { round, text: String::new() });
+                let live = m.get_or_insert_with(HashMap::new).entry(uid.clone()).or_insert_with(|| Live { round, text: String::new(), thinking: String::new() });
                 if live.round != round {
-                    *live = Live { round, text: String::new() };
+                    *live = Live { round, text: String::new(), thinking: String::new() };
                 }
                 live.text.push_str(&d);
+                live.thinking.push_str(&t);
             }
-            app.hub.to_user(&uid, "agent:delta", json!({ "round": round, "at": at, "d": d }));
-            at += d.encode_utf16().count();
+            if !t.is_empty() {
+                app.hub.to_user(&uid, "agent:think", json!({ "round": round, "at": think_at, "d": t }));
+                think_at += t.encode_utf16().count();
+            }
+            if !d.is_empty() {
+                app.hub.to_user(&uid, "agent:delta", json!({ "round": round, "at": at, "d": d }));
+                at += d.encode_utf16().count();
+            }
         }
     });
     (tx, task)
@@ -1933,22 +2003,27 @@ async fn confirm(State(app): AppState, AuthUser(me, token): AuthUser, Json(body)
     let (app2, me2) = (app.clone(), me.clone());
     let approve = body.approve;
     in_background(&app, &me, guard, async move {
-        let ctx = Ctx::load(&app2, &me2).await;
-        let mut results = Vec::new();
-        for c in &calls {
-            let name = c["name"].as_str().unwrap_or_default();
-            if !approve && needs_confirm(name) {
-                results.push(tool_result(&c["id"], Err("A pessoa recusou esta ação; ela não foi feita.".into())));
-                continue;
-            }
-            status(&app2, &me2, &describe(&app2, name, &c["input"]).await);
-            let r = execute(&app2, &me2, &token, &ctx, name, &c["input"]).await;
-            results.push(tool_result(&c["id"], r));
-        }
-        save_turn(&app2, &me2.id, "user", &Value::Array(results)).await.map_err(|e| e.1)?;
+        apply_calls(&app2, &me2, &token, &calls, approve).await?;
         run(&app2, &me2, &token, &using).await
     })
     .await
+}
+
+/// Faz (ou recusa) as ações que esperavam a aprovação da pessoa e guarda os resultados na conversa.
+async fn apply_calls(app: &Arc<App>, me: &User, token: &str, calls: &[Value], approve: bool) -> Result<(), String> {
+    let ctx = Ctx::load(app, me).await;
+    let mut results = Vec::new();
+    for c in calls {
+        let name = c["name"].as_str().unwrap_or_default();
+        if !approve && needs_confirm(name) {
+            results.push(tool_result(&c["id"], Err("A pessoa recusou esta ação; ela não foi feita.".into())));
+            continue;
+        }
+        status(app, me, &describe(app, name, &c["input"]).await);
+        let r = execute(app, me, token, &ctx, name, &c["input"]).await;
+        results.push(tool_result(&c["id"], r));
+    }
+    save_turn(app, &me.id, "user", &Value::Array(results)).await.map_err(|e| e.1)
 }
 
 // ---------- Por voz (veja `crate::voice_agent`) ----------
@@ -2030,6 +2105,62 @@ pub async fn ask_by_voice(app: &Arc<App>, me: &User, token: &str, text: &str, at
     let needs_confirm = !pending_calls(&turns).is_empty();
     let text = turns.iter().rev().find(|t| t.role == "assistant").map(|t| answer_text(&t.content).0).unwrap_or_default();
     Ok(VoiceReply { text, needs_confirm })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SpokenBody {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    local_time: String,
+    #[serde(default)]
+    tz_offset: i64,
+    #[serde(default)]
+    tab: Option<String>,
+    /// Resposta falada a "posso fazer?": aprova (ou recusa) as ações que esperavam, no lugar de um pedido novo.
+    #[serde(default)]
+    approve: Option<bool>,
+}
+
+/// Aprova ou recusa por voz as ações pendentes e espera a resposta (o mesmo que o botão da janela do assistente).
+async fn confirm_by_voice(app: &Arc<App>, me: &User, token: &str, approve: bool) -> Result<VoiceReply, String> {
+    if me.guest || !has_access_for(app, me).await {
+        return Err("Você não tem acesso ao assistente.".into());
+    }
+    let using = resolve_voice(app, me).await.map_err(|e| e.1)?.ok_or("O assistente ainda não foi configurado.")?;
+    let guard = take_busy(&me.id).map_err(|e| e.1)?;
+    let calls = pending_calls(&load_turns(app, &me.id).await.map_err(|e| e.1)?);
+    if calls.is_empty() {
+        return Err("Não havia nada esperando confirmação.".into());
+    }
+    set_error(&me.id, None);
+    status(app, me, if approve { "Fazendo o que você aprovou…" } else { "Pensando…" });
+    let outcome = match apply_calls(app, me, token, &calls, approve).await {
+        Ok(()) => run(app, me, token, &using).await,
+        Err(e) => Err(e),
+    };
+    drop(guard);
+    set_error(&me.id, outcome.clone().err());
+    app.hub.to_user(&me.id, "agent:status", json!({ "busy": false }));
+    app.hub.to_user(&me.id, "agent:done", json!({}));
+    outcome?;
+    let turns = load_turns(app, &me.id).await.map_err(|e| e.1)?;
+    let needs_confirm = !pending_calls(&turns).is_empty();
+    let text = turns.iter().rev().find(|t| t.role == "assistant").map(|t| answer_text(&t.content).0).unwrap_or_default();
+    Ok(VoiceReply { text, needs_confirm })
+}
+
+/// `POST /api/agent/spoken`: um pedido falado no carro (Android Auto; o app já transcreveu a fala). Espera a
+/// resposta, curta, para o app ler em voz alta; `needsConfirm`: o assistente parou esperando a pessoa aprovar.
+async fn spoken(State(app): AppState, AuthUser(me, token): AuthUser, Json(body): Json<SpokenBody>) -> ApiResult<Json<Value>> {
+    let at = VoiceAsk { local_time: body.local_time, tz_offset: body.tz_offset, guild_id: None, channel_id: None, page: "car".into(), tab: body.tab };
+    let r = match body.approve {
+        Some(approve) => confirm_by_voice(&app, &me, &token, approve).await,
+        None => ask_by_voice(&app, &me, &token, &body.text, &at, None).await,
+    }
+    .map_err(bad)?;
+    Ok(Json(json!({ "text": crate::voice_agent::for_speech(&r.text), "needsConfirm": r.needs_confirm })))
 }
 
 // ---------- O assistente do servidor (canais de voz e @assistente; veja `crate::voice_agent`) ----------
@@ -2220,10 +2351,13 @@ async fn server_loop(
     };
     let who = crate::models::plain_text(&me.display_name);
     let place = if ask.voice {
+        let ready = crate::voice_models::CANNED.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", ");
         format!(
-            "no canal de voz \"{}\", e a resposta vai ser falada para todos da chamada. Seja objetivo: uma ou duas frases \
-             curtas, direto ao ponto, sem introdução, sem repetir o pedido e sem perguntar de volta o que não for preciso; \
-             sem markdown, listas, links ou emojis",
+            "no canal de voz \"{}\", e a resposta vai ser falada para todos da chamada. Quando o pedido for uma ação (criar ou \
+             apagar canal, tocar, pausar ou pular música, mandar mensagem, agendar, ligar…), responda só com a confirmação, \
+             simples, curta e objetiva, sem explicar o que fez: de preferência exatamente uma destas frases, que já têm a voz \
+             pronta: {ready}. Quando for um pedido de informação, responda direto em uma ou duas frases curtas, sem introdução, \
+             sem repetir o pedido e sem perguntar de volta o que não for preciso. Sempre sem markdown, listas, links ou emojis",
             crate::models::plain_text(&ask.channel_name)
         )
     } else {
@@ -2271,6 +2405,8 @@ async fn server_loop(
     ] }));
     let http = reqwest::Client::builder().timeout(Duration::from_secs(300)).build().map_err(|e| e.to_string())?;
     let mut pauses = 0;
+    // a execução de código da pesquisa com filtro: o mesmo contêiner nos passos seguintes (`pause_turn`)
+    let mut container: Option<String> = None;
     let mut said = String::new();
     let mut done = false;
     for _ in 0..MAX_STEPS {
@@ -2284,18 +2420,28 @@ async fn server_loop(
             "output_config": { "effort": if ask.voice { "low" } else { "medium" } },
             "fallbacks": "default",
         });
-        let res = match llm::call(&http, using, &req).await {
-            Ok(v) => v,
-            Err(f) if web.is_some() && f.status == 400 && f.detail.to_lowercase().contains("web_search") => {
-                WEB_REFUSED.lock().unwrap().get_or_insert_with(HashSet::new).insert(hint(&using.key));
-                web = None;
-                tools.retain(|t| t["name"] != "web_search");
-                own_web = own_search(app, &owner.id, &mut tools).await;
-                req["tools"] = json!(tools);
-                llm::call(&http, using, &req).await.map_err(|f| f.message)?
+        if let Some(c) = &container {
+            req["container"] = json!(c);
+        }
+        // a pesquisa recusada: tenta a versão básica e, se também não der, a do próprio app
+        let res = loop {
+            match llm::call(&http, using, &req).await {
+                Ok(v) => break v,
+                Err(f) if web.is_some() && web_rejected(&f) => {
+                    tools.retain(|t| t["name"] != "web_search");
+                    web = web_refused(using, web.as_ref().unwrap_or(&Value::Null), &f.detail);
+                    match &web {
+                        Some(w) => tools.push(w.clone()),
+                        None => own_web = own_search(app, &owner.id, &mut tools).await,
+                    }
+                    req["tools"] = json!(tools);
+                }
+                Err(f) => return Err(f.message),
             }
-            Err(f) => return Err(f.message),
         };
+        if let Some(c) = res["container"]["id"].as_str() {
+            container = Some(c.to_string());
+        }
         record_usage(app, &owner.id, using.own, &res).await;
         let stop = res["stop_reason"].as_str().unwrap_or_default().to_string();
         let content = res.get("content").cloned().unwrap_or_else(|| json!([]));
@@ -2423,6 +2569,16 @@ fn people_line(people: &[Value]) -> String {
 /// canal ou a conversa aberta e a chamada em que ela está. Tudo pela própria API, com o login dela (um id que
 /// ela não pode ver não traz nada).
 async fn page_context(app: &App, me: &User, token: &str, body: &SendBody) -> String {
+    // a pessoa tirou do pedido o que está na tela (o X em "Vendo …"): nada da tela vai junto
+    if body.page.kind == "none" {
+        return "\nTela aberta: a pessoa preferiu não mandar o que está na tela neste pedido (não suponha servidor, canal nem chamada).".to_string();
+    }
+    // pelo Android Auto: a pessoa está dirigindo e ouve a resposta (não lê)
+    if body.page.kind == "car" {
+        return "\nOnde: a pessoa está DIRIGINDO e falou pelo PadoSpeak no carro (Android Auto). A resposta vai ser lida em voz alta: \
+                seja muito breve (uma ou duas frases), sem listas, e nunca peça para ela ler ou olhar a tela."
+            .to_string();
+    }
     let tz = body.tz_offset;
     let mut out = String::new();
     let kind = match body.page.kind.as_str() {
@@ -2621,7 +2777,8 @@ Onde você aparece: num balão aberto por cima da tela que a pessoa está usando
 - Chamada travando, com atraso, voz picotando ou vídeo ruim: veja os dados com call_quality e explique em linguagem simples o \
 que eles mostram (conexão direta, pelo SFU ou pelo relay; latência; perda de pacotes; o que limita o envio) e o que a pessoa pode fazer.\n\
 - Para o que está fora do app (notícias, documentação, preços, como fazer algo), pesquise na internet com web_search ou \
-search_internet (a que estiver disponível; open_page lê uma página inteira) e diga de onde veio a informação, com o endereço.\n\
+search_internet (a que estiver disponível; open_page lê uma página inteira) e diga de onde veio a informação, com o endereço. Você tem acesso à internet por essas ferramentas: nunca \
+diga que não consegue pesquisar; para o que pode ter mudado (notícias, preços, versões, resultados), pesquise antes de responder.\n\
 - Para fazer algo mais tarde (\"daqui a 1 hora\", \"amanhã às 9h\"), com a hora local da pessoa (o contexto traz a hora e o \
 fuso): schedule_message manda uma mensagem; schedule_action roda uma ação exata de outra ferramenta; schedule_task deixa uma \
 instrução para você fazer sozinho na hora (resumir, conferir, avisar). Repetir (\"todo dia\") só aparece para administradores do \
@@ -2681,8 +2838,12 @@ struct Call {
     input: Value,
 }
 
+fn web_key(using: &Resolved) -> String {
+    format!("{}|{}", hint(&using.key), using.model)
+}
+
 /// A pesquisa na internet para este modelo (a versão com filtro dinâmico só nos modelos que a aceitam), ou
-/// nada: desligada pela variável, ou recusada antes para esta chave.
+/// nada: desligada pela variável, ou recusada antes para esta chave e este modelo.
 fn web_search_tool(using: &Resolved) -> Option<Value> {
     if using.kind() != llm::Kind::Anthropic {
         return None;
@@ -2690,14 +2851,28 @@ fn web_search_tool(using: &Resolved) -> Option<Value> {
     if std::env::var("AGENT_WEB_SEARCH").is_ok_and(|v| matches!(v.trim().to_lowercase().as_str(), "off" | "0" | "false" | "no" | "nao" | "não")) {
         return None;
     }
-    if WEB_REFUSED.lock().unwrap().as_ref().is_some_and(|s| s.contains(&hint(&using.key))) {
+    let refused = WEB_REFUSED.lock().unwrap().as_ref().and_then(|m| m.get(&web_key(using)).copied()).unwrap_or(0);
+    let modern = WEB_DYNAMIC.iter().any(|p| using.model.starts_with(p)) || using.model.starts_with("claude-sonnet-4-6");
+    let dynamic = modern && refused == 0;
+    if refused >= 2 || (!modern && refused >= 1) {
         return None;
     }
-    let m = using.model.as_str();
-    let dynamic = ["claude-opus-5", "claude-sonnet-5", "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8", "claude-sonnet-4-6", "claude-fable-5"]
-        .iter()
-        .any(|p| m.starts_with(p));
     Some(json!({ "type": if dynamic { WEB_SEARCH } else { WEB_SEARCH_BASIC }, "name": "web_search", "max_uses": WEB_SEARCH_MAX_USES }))
+}
+
+/// A API recusou o pedido por causa da pesquisa (a versão da ferramenta, ou a execução de código que o filtro
+/// dinâmico usa, não liberada para a organização da chave).
+fn web_rejected(f: &llm::Failure) -> bool {
+    let d = f.detail.to_lowercase();
+    matches!(f.status, 400 | 403) && (d.contains("web_search") || d.contains("code_execution") || d.contains("code execution"))
+}
+
+/// Anota a recusa da pesquisa `tool` e devolve a próxima a tentar: a básica, ou nenhuma (aí vale a do app).
+fn web_refused(using: &Resolved, tool: &Value, detail: &str) -> Option<Value> {
+    let level = if tool["type"] == WEB_SEARCH { 1 } else { 2 };
+    eprintln!("assistente: a API recusou a pesquisa na internet ({}) para {}: {}", tool["type"].as_str().unwrap_or("?"), using.model, detail.chars().take(200).collect::<String>());
+    WEB_REFUSED.lock().unwrap().get_or_insert_with(HashMap::new).insert(web_key(using), level);
+    web_search_tool(using)
 }
 
 #[derive(Deserialize)]
@@ -2776,6 +2951,7 @@ async fn run(app: &Arc<App>, me: &User, token: &str, using: &Resolved) -> Result
     }
     let http = reqwest::Client::builder().timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())?;
     let mut pauses = 0;
+    let mut container: Option<String> = None;
     for _ in 0..MAX_STEPS {
         let turns = load_turns(app, &me.id).await.map_err(|e| e.1)?;
         let messages: Vec<Value> = turns.iter().map(|t| json!({ "role": t.role, "content": t.content })).collect();
@@ -2785,7 +2961,8 @@ async fn run(app: &Arc<App>, me: &User, token: &str, using: &Resolved) -> Result
             "system": system_for(ctx.app_admin),
             "tools": tools,
             "messages": messages,
-            "thinking": { "type": "adaptive" },
+            // o resumo do raciocínio aparece na conversa (a linha do tempo do pensamento)
+            "thinking": { "type": "adaptive", "display": "summarized" },
             "output_config": { "effort": "medium" },
             "fallbacks": "default",
             "cache_control": { "type": "ephemeral" },
@@ -2795,23 +2972,31 @@ async fn run(app: &Arc<App>, me: &User, token: &str, using: &Resolved) -> Result
         let round = ROUND.fetch_add(1, Ordering::Relaxed);
         let _live = LiveGuard(me.id.clone());
         let (sink, forwarding) = forward_live(app, &me.id, round);
-        let got = match llm::call_streaming(&http, using, &body, Some(&sink)).await {
-            Ok(v) => Ok(v),
-            // a organização da chave não liberou a pesquisa na internet: segue sem ela (e não tenta mais)
-            Err(f) if web.is_some() && f.status == 400 && f.detail.to_lowercase().contains("web_search") => {
-                eprintln!("assistente: a pesquisa na internet foi recusada para esta chave; seguindo sem ela");
-                WEB_REFUSED.lock().unwrap().get_or_insert_with(HashSet::new).insert(hint(&using.key));
-                web = None;
-                tools.retain(|t| t["name"] != "web_search");
-                own_web = own_search(app, &me.id, &mut tools).await;
-                body["tools"] = json!(tools);
-                llm::call_streaming(&http, using, &body, Some(&sink)).await
+        if let Some(c) = &container {
+            body["container"] = json!(c);
+        }
+        // a pesquisa recusada (a versão da ferramenta não liberada para a chave ou o modelo): tenta a básica e, se
+        // também não der, segue com a do próprio app (e não tenta mais)
+        let got = loop {
+            match llm::call_streaming(&http, using, &body, Some(&sink)).await {
+                Err(f) if web.is_some() && web_rejected(&f) => {
+                    tools.retain(|t| t["name"] != "web_search");
+                    web = web_refused(using, web.as_ref().unwrap_or(&Value::Null), &f.detail);
+                    match &web {
+                        Some(w) => tools.push(w.clone()),
+                        None => own_web = own_search(app, &me.id, &mut tools).await,
+                    }
+                    body["tools"] = json!(tools);
+                }
+                r => break r,
             }
-            Err(f) => Err(f),
         };
         drop(sink);
         let _ = forwarding.await;
         let res = got.map_err(|f| f.message)?;
+        if let Some(c) = res["container"]["id"].as_str() {
+            container = Some(c.to_string());
+        }
         record_usage(app, &me.id, using.own, &res).await;
         // o anel de contexto: o pedido que acabou de ir (com a resposta), como a API contou
         let u = &res["usage"];
@@ -3485,16 +3670,15 @@ pub(crate) fn tool_defs(ctx: &Ctx) -> Vec<Tool> {
                 &["server_id", "user_id", "action"],
             ),
         });
-        // ligar como a pessoa (o app dela entra na chamada); no assistente do servidor, não (ele age por quem falou na
-        // chamada do servidor, e ligar tiraria a pessoa de lá)
-        if ctx.server_guild.is_none() {
+        // ligar como a pessoa (o app dela entra na chamada); quem está num canal de voz sai dele para a ligação
+        {
             t.push(Tool {
                 name: "call_user",
                 desc: "Liga (chamada de voz) para alguém em nome da pessoa, como o botão de ligar da conversa direta: o app de \
                        quem pede entra na chamada da conversa direta com essa pessoa e ela recebe o toque. Para \"ligue para o \
                        fulano\". Passe user_id (de list_conversations ou get_server) ou name (o nome ou o usuário: procura entre \
                        os amigos, as conversas diretas e quem está nos mesmos servidores; com mais de uma pessoa parecida, \
-                       devolve a lista para perguntar qual). A pessoa confirma antes.",
+                       devolve a lista para perguntar qual). Se quem pede está num canal de voz, ela sai do canal para ligar (só ela).",
                 schema: obj(
                     json!({
                         "user_id": { "type": "string", "description": "Quem recebe a ligação" },
@@ -3808,10 +3992,13 @@ pub(crate) async fn execute(app: &Arc<App>, me: &User, token: &str, ctx: &Ctx, n
             let dm = call(app, token, Method::POST, "/api/dms", Some(json!({ "userId": user }))).await?;
             let dm_id = dm["id"].as_str().ok_or("Não deu para abrir a conversa")?.to_string();
             let tab = RECENT.lock().unwrap().as_ref().and_then(|m| m.get(&me.id)).and_then(|r| r.tab.clone());
-            // o app (a aba que pediu) entra na chamada da conversa; entrar faz tocar para a outra pessoa
-            app.hub.to_user(&me.id, "agent:action", json!({ "type": "call", "userId": user, "dmId": dm_id, "tab": tab }));
+            // numa chamada (o canal de voz do servidor, por exemplo): liga o aparelho que está nela, que sai de lá
+            let in_call = app.hub.voice_of_user(&me.id).map(|(ch, _)| ch);
+            // o app (a aba que pediu, ou a que está na chamada) entra na chamada da conversa; entrar faz tocar para a outra pessoa
+            app.hub.to_user(&me.id, "agent:action", json!({ "type": "call", "userId": user, "dmId": dm_id, "tab": tab, "inCall": in_call }));
             let away = if app.hub.has_conn(&user) { "" } else { " A pessoa está sem o app aberto agora: o toque chega quando ela abrir, se a chamada continuar." };
-            Ok(json!(format!("Ligando para {name}: o app de quem pediu entrou na chamada da conversa direta e o toque foi para {name}.{away}")))
+            let left = if in_call.is_some() { " Quem pediu saiu da chamada em que estava." } else { "" };
+            Ok(json!(format!("Ligando para {name}: o app de quem pediu entrou na chamada da conversa direta e o toque foi para {name}.{left}{away}")))
         }
         "pin_message" => {
             let id = id_of(input, "message_id")?;
@@ -4546,6 +4733,7 @@ async fn task_loop(app: &Arc<App>, user: &User, token: &str, using: &Resolved, i
     let mut messages = vec![json!({ "role": "user", "content": [{ "type": "text", "text": header }, { "type": "text", "text": instruction }] })];
     let http = reqwest::Client::builder().timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())?;
     let mut pauses = 0;
+    let mut container: Option<String> = None;
     let mut said = String::new();
     for _ in 0..MAX_STEPS {
         let mut body = json!({
@@ -4558,18 +4746,27 @@ async fn task_loop(app: &Arc<App>, user: &User, token: &str, using: &Resolved, i
             "output_config": { "effort": "medium" },
             "fallbacks": "default",
         });
-        let res = match llm::call(&http, using, &body).await {
-            Ok(v) => v,
-            Err(f) if web.is_some() && f.status == 400 && f.detail.to_lowercase().contains("web_search") => {
-                WEB_REFUSED.lock().unwrap().get_or_insert_with(HashSet::new).insert(hint(&using.key));
-                web = None;
-                tools.retain(|t| t["name"] != "web_search");
-                own_web = own_search(app, &user.id, &mut tools).await;
-                body["tools"] = json!(tools);
-                llm::call(&http, using, &body).await.map_err(|f| f.message)?
+        if let Some(c) = &container {
+            body["container"] = json!(c);
+        }
+        let res = loop {
+            match llm::call(&http, using, &body).await {
+                Ok(v) => break v,
+                Err(f) if web.is_some() && web_rejected(&f) => {
+                    tools.retain(|t| t["name"] != "web_search");
+                    web = web_refused(using, web.as_ref().unwrap_or(&Value::Null), &f.detail);
+                    match &web {
+                        Some(w) => tools.push(w.clone()),
+                        None => own_web = own_search(app, &user.id, &mut tools).await,
+                    }
+                    body["tools"] = json!(tools);
+                }
+                Err(f) => return Err(f.message),
             }
-            Err(f) => return Err(f.message),
         };
+        if let Some(c) = res["container"]["id"].as_str() {
+            container = Some(c.to_string());
+        }
         record_usage(app, payer, using.own, &res).await;
         let stop = res["stop_reason"].as_str().unwrap_or_default().to_string();
         let content = res.get("content").cloned().unwrap_or_else(|| json!([]));
@@ -4876,6 +5073,38 @@ pub(crate) fn detail(name: &str, input: &Value) -> Value {
 mod tests {
     use super::*;
 
+    fn anthropic(model: &str, key: &str) -> Resolved {
+        Resolved {
+            key: key.into(),
+            model: model.into(),
+            own: true,
+            provider: "anthropic".into(),
+            base: String::new(),
+            local: None,
+            tuning: llm::Tuning::default(),
+        }
+    }
+
+    #[test]
+    fn pesquisa_na_internet_por_modelo() {
+        // o Haiku 5.5 tem a versão com filtro dinâmico (antes recebia a básica)
+        assert_eq!(web_search_tool(&anthropic("claude-haiku-5-5", "k-haiku")).unwrap()["type"], WEB_SEARCH);
+        assert_eq!(web_search_tool(&anthropic("claude-opus-5-5", "k-opus")).unwrap()["type"], WEB_SEARCH);
+        assert_eq!(web_search_tool(&anthropic("claude-haiku-4-5", "k-old")).unwrap()["type"], WEB_SEARCH_BASIC);
+        // recusada: primeiro a básica, depois nenhuma (a do app); só para esta chave e este modelo
+        let h = anthropic("claude-haiku-5-5", "k-recusa");
+        let first = web_search_tool(&h).unwrap();
+        let next = web_refused(&h, &first, "web_search_20260318 is not enabled").unwrap();
+        assert_eq!(next["type"], WEB_SEARCH_BASIC);
+        assert!(web_refused(&h, &next, "web_search not enabled").is_none());
+        assert!(web_search_tool(&h).is_none());
+        assert_eq!(web_search_tool(&anthropic("claude-sonnet-5-5", "k-recusa")).unwrap()["type"], WEB_SEARCH, "outro modelo da mesma chave continua");
+        let f = |status, detail: &str| llm::Failure { status, detail: detail.into(), message: String::new() };
+        assert!(web_rejected(&f(400, "tools.0: web_search_20260318 is not supported")));
+        assert!(web_rejected(&f(400, "code execution is not enabled for this organization")));
+        assert!(!web_rejected(&f(400, "messages: prompt is too long")));
+    }
+
     #[test]
     fn lugar_do_servidor_de_modelos() {
         assert_eq!(local_place("Servidor de modelos (Teste voz (laptop))"), "Teste voz (laptop)");
@@ -4909,7 +5138,7 @@ mod tests {
         let me = Ctx { app_admin: false, owner: false, modules: crate::modules::Modules::default(), repeat: "admins", auto: false, server_guild: None };
         assert!(tool_defs(&me).iter().any(|t| t.name == "call_user"));
         let server = Ctx { server_guild: Some("g".into()), ..me };
-        assert!(!tool_defs(&server).iter().any(|t| t.name == "call_user"), "o assistente do servidor não liga");
+        assert!(tool_defs(&server).iter().any(|t| t.name == "call_user"), "o assistente do servidor também liga (quem pediu sai do canal)");
         // repetir: só administradores do app; agendar uma vez vale para todos
         let rep = json!({ "repeat_minutes": 1440 });
         assert!(repeat_of(&comum, &rep).is_err());

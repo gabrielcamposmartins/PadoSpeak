@@ -758,6 +758,14 @@ ALTER TABLE agent_jobs ADD COLUMN guild_id TEXT;
 ALTER TABLE agent_prefs ADD COLUMN stop_words TEXT;
 "#,
     ),
+    (
+        36,
+        r#"
+-- Conversar por voz com o assistente pessoal só quando chamado pela palavra de ativação, como no canal de voz (JSON:
+-- {"on": bool, "word": "assistente"}; vazio = cada fala vira um pedido).
+ALTER TABLE agent_prefs ADD COLUMN voice_wake TEXT;
+"#,
+    ),
 ];
 
 impl Db {

@@ -9,6 +9,7 @@ import { unlockAudio } from './lib/sounds.js';
 import { unlockSoundboard, setSoundboardOutput } from './lib/soundboard.js';
 import { openFromUrl, initBackNavigation, setMyActivity, useStore, connRegistry } from './store.js';
 import { initAndroid } from './lib/android.js';
+import { initCar } from './lib/car.js';
 import { networkChanged } from './lib/realtime.js';
 import { watchActivity, setCustomPrograms } from './lib/activity.js';
 import { setGameOverlay, setOverlayBlocked } from './lib/gameOverlay.js';
@@ -39,6 +40,8 @@ initBackNavigation();
 onNotificationClick(openFromUrl);
 // App do Android: notificações, chamada em segundo plano e o botão "Sair da chamada".
 initAndroid({ connRegistry, openFromUrl, useStore, networkChanged });
+// App do Android no carro (Android Auto): conversas, ligações, assistente e "Dirigindo …" no status.
+initCar({ connRegistry, useStore, setMyActivity });
 // App do Windows: o jogo em foco vai para o status ("Jogando …").
 setCustomPrograms(useStore.getState().prefs.customGames);
 watchActivity(setMyActivity);

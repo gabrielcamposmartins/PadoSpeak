@@ -12,6 +12,7 @@ class CallActionReceiver : BroadcastReceiver() {
         const val ACTION_LEAVE = "dev.padospeak.android.LEAVE_CALL"
         const val ACTION_DECLINE = "dev.padospeak.android.DECLINE_CALL"
         const val ACTION_REPLY = "dev.padospeak.android.REPLY"
+        const val ACTION_READ = "dev.padospeak.android.MARK_READ"
         const val EXTRA_KEY = "key"
     }
 
@@ -26,6 +27,10 @@ class CallActionReceiver : BroadcastReceiver() {
             ACTION_DECLINE -> {
                 if (url != null) Bridge.open(url)
                 Notifier.cancelRing(ctx)
+            }
+            ACTION_READ -> {
+                intent.getStringExtra(EXTRA_KEY)?.let { Notifier.markRead(ctx, it) }
+                if (url != null) Bridge.send(JSONObject().put("type", "markRead").put("url", url))
             }
             ACTION_REPLY -> {
                 val text = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(Notifier.KEY_REPLY)?.toString()?.trim()

@@ -54,6 +54,7 @@ import {
   SquarePlus,
   CircleCheck,
   Gamepad2,
+  Car,
   EyeOff,
   Plus,
   Music2,
@@ -89,6 +90,7 @@ import { GoogleButton, useAuthOptions, AccountSettings } from './AccountAuth.jsx
 import VolumeSlider from './Volume.jsx';
 import { isDesktop, isTauri, isAndroidApp, androidAppVersion, DOWNLOAD_URL, ANDROID_URL, DEFAULT_SERVER, openExternal } from '../lib/env.js';
 import { androidKeepAlive, setAndroidKeepAlive, useAndroidStatus, androidFix } from '../lib/android.js';
+import { useCarPrefs, setCarPref } from '../lib/car.js';
 import { usePwa, installState, install, pushStatus, enablePush, disablePush } from '../lib/pwa.js';
 import { ConnProvider, useConn } from './conn.jsx';
 import { PollModal } from './Polls.jsx';
@@ -1053,6 +1055,58 @@ function AndroidBackground() {
           </small>
         </span>
       </label>
+      <AndroidCar />
+    </>
+  );
+}
+
+/** App do Android no carro (Android Auto): ler as mensagens em voz alta e "Dirigindo …" no status. */
+function AndroidCar() {
+  const p = useCarPrefs();
+  const [name, setName] = useState(null);
+  // APK antigo (sem o carro): não responde, e a seção não aparece
+  if (!p) return null;
+  const typed = name ?? p.name ?? '';
+  const saveName = () => {
+    const v = typed.trim().slice(0, 40);
+    if (v !== (p.name || '')) setCarPref('name', v);
+    setName(null);
+  };
+  return (
+    <>
+      <div className="settings-sec">No carro (Android Auto)</div>
+      <label className="checkbox">
+        <input type="checkbox" checked={p.read} onChange={(e) => setCarPref('read', e.target.checked)} />
+        <span>
+          Ler em voz alta as mensagens recebidas enquanto dirijo
+          <small className="check-hint">
+            Com o celular conectado ao carro, as mensagens que chegariam como notificação são lidas pelo som do carro (o volume da música
+            abaixa enquanto lê). Durante uma chamada, nada é lido.
+          </small>
+        </span>
+      </label>
+      <label className="checkbox">
+        <input type="checkbox" checked={p.status} onChange={(e) => setCarPref('status', e.target.checked)} />
+        <span>
+          Mostrar “Dirigindo” no meu status
+          <small className="check-hint">
+            Amigos e servidores veem “Dirigindo”, com o nome do carro e a velocidade, enquanto o celular estiver conectado ao carro.
+          </small>
+        </span>
+      </label>
+      {p.status && (
+        <label className="field">
+          <span>Nome do carro no status</span>
+          <input
+            value={typed}
+            maxLength={40}
+            placeholder="O nome que o carro informa"
+            onChange={(e) => setName(e.target.value)}
+            onBlur={saveName}
+            onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+          />
+        </label>
+      )}
     </>
   );
 }
@@ -2414,7 +2468,17 @@ function ProfileCard({ close, userId }) {
           <UserName user={user} /> {(user.lan || !isServer) && <span className="lan-tag">LAN</span>}
         </h2>
         <div className="profile-username">@{user.username}</div>
-        {game?.name && (
+        {game?.type === 'driving' && (
+          <section className="profile-game">
+            <h4>Dirigindo</h4>
+            <p>
+              <Car size={16} aria-hidden="true" /> <b>{game.name || 'No carro'}</b>
+              {Number.isFinite(game.speed) ? <span> · {game.speed} km/h</span> : null}
+              {game.since ? <span className="sub"> · há {sinceText(game.since)}</span> : null}
+            </p>
+          </section>
+        )}
+        {game?.name && game.type !== 'driving' && (
           <section className="profile-game">
             <h4>Jogando</h4>
             <p>

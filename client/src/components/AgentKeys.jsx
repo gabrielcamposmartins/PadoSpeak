@@ -338,6 +338,7 @@ export default function AgentKeys({ scope = 'me' }) {
             </span>
           </label>
           <div className="settings-sec">Conversa por voz</div>
+          <WakeSetting info={info} busy={busy} run={run} api={api} path={paths.view} />
           <StopWordsEditor
             label="Frases para parar a fala"
             words={info.stopWords || []}
@@ -364,6 +365,43 @@ export default function AgentKeys({ scope = 'me' }) {
  * app do Windows, que roda com `--mcp` como servidor MCP (veja `server/src/agent_mcp.rs`). Começa desligado; a
  * escolha é da conta, e cada app do Windows em que ela está entrada guarda o login para a ponte.
  */
+/**
+ * Conversar por voz com o assistente pessoal só quando chamado pela palavra de ativação (como no canal de voz): o
+ * microfone fica ouvindo, mas só o que vem depois da palavra vira pedido.
+ */
+function WakeSetting({ info, busy, run, api, path }) {
+  const wake = info.voiceWake || { on: false, word: 'assistente' };
+  const [word, setWord] = useState(wake.word || 'assistente');
+  useEffect(() => setWord(wake.word || 'assistente'), [wake.word]);
+  const changed = word.trim().toLowerCase() !== (wake.word || '').toLowerCase();
+  const save = (on, w = word) => run(() => api().put(path, { voiceWake: { on, word: w.trim() } }), on ? `Só responde quando você disser “${w.trim()}”` : 'Cada fala vira um pedido');
+  return (
+    <>
+      <label className="checkbox">
+        <input type="checkbox" checked={Boolean(wake.on)} disabled={busy} onChange={(e) => save(e.target.checked, word.trim() ? word : 'assistente')} />
+        <span>
+          Só responder quando eu chamar
+          <small className="check-hint">
+            O microfone fica ligado, mas o assistente só responde ao que vem depois da palavra de ativação, como no canal de voz (“{(word || 'assistente').trim()}, que horas são?”).
+            Dizer só a palavra e esperar também funciona: a fala seguinte vira o pedido.
+          </small>
+        </span>
+      </label>
+      {wake.on && (
+        <div className="field">
+          <label htmlFor="agent-wake-word">Palavra de ativação</label>
+          <div className="gs-name-row">
+            <input id="agent-wake-word" value={word} maxLength={24} disabled={busy} onChange={(e) => setWord(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && changed && word.trim() && save(true)} />
+            <button type="button" className="btn small-btn" disabled={busy || !changed || !word.trim()} onClick={() => save(true)}>
+              Salvar
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
 function AgentMcp({ info, busy, run, api, path }) {
   const [app, setApp] = useState(null); // { exe, args } do app do Windows; false = versão sem o MCP
   useEffect(() => {

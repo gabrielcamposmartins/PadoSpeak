@@ -30,12 +30,14 @@ import {
   AudioLines,
   Cpu,
   CircleDashed,
+  Brain,
+  EyeOff,
 } from 'lucide-react';
 import { useStore } from '../store.js';
 import { storage } from '../lib/api.js';
 import { RichText } from './Emotes.jsx';
 import { useLayout } from '../lib/layout.js';
-import { requestContext, scopeLabel } from '../lib/agentContext.js';
+import { requestContext, scopeLabel, scopeHidden, hideScope } from '../lib/agentContext.js';
 import { useAgentVoice, AgentMicButton, HealthAlert, useModelsHealth } from './VoiceAgent.jsx';
 import { DictateButton } from './Transcribe.jsx';
 import './agent.css';
@@ -171,7 +173,8 @@ function saveCached(kind, value) {
 function syncLive(d) {
   useStore.setState((st) => {
     const cur = st.agentLive;
-    if (d?.live) return { agentLive: cur && cur.round === d.live.round && cur.text.length > d.live.text.length ? cur : d.live };
+    const size = (l) => (l?.text?.length || 0) + (l?.thinking?.length || 0);
+    if (d?.live) return { agentLive: cur && cur.round === d.live.round && size(cur) > size(d.live) ? cur : d.live };
     if (cur && (!d?.busy || cur.round <= (d?.roundDone || 0))) return { agentLive: null };
     return {};
   });
@@ -204,6 +207,7 @@ export default function AgentPopover({ page = false }) {
   const status = useStore((s) => s.agentStatus);
   const isOwner = useStore((s) => Boolean(s.appAdmin?.owner));
   const scope = useStore(scopeLabel);
+  const scopeOff = useStore(scopeHidden);
   const phone = useLayout() === 'phone';
   const place = useStore((s) => (s.prefs?.agentPlace === 'float' ? 'float' : 'rail'));
   const focusTick = useStore((s) => s.agentFocus);
@@ -337,12 +341,15 @@ export default function AgentPopover({ page = false }) {
   const spoken = voice.state === 'thinking' && voice.ask && lastUser?.text !== voice.ask ? voice.ask : null;
   const view = [...items];
   if (draft || spoken) view.push({ role: 'user', text: draft || spoken });
-  const streaming = Boolean(live?.text) && working;
+  const streaming = Boolean(live?.text || live?.thinking) && working;
   if (streaming) {
-    const part = { kind: 'text', text: live.text, live: true };
+    // o raciocínio desta volta (enquanto pensa) e o texto que já começou a chegar
+    const more = [];
+    if (live.thinking) more.push({ kind: 'thinking', text: live.thinking, live: !live.text });
+    if (live.text) more.push({ kind: 'text', text: live.text, live: true });
     const last = view[view.length - 1];
-    if (last?.role === 'assistant') view[view.length - 1] = { ...last, parts: [...partsOf(last), part] };
-    else view.push({ role: 'assistant', parts: [part] });
+    if (last?.role === 'assistant') view[view.length - 1] = { ...last, parts: [...partsOf(last), ...more] };
+    else view.push({ role: 'assistant', parts: more });
   }
   // o tamanho escolhido, sem passar da tela (no celular, só a altura)
   const sz = resize.size;
@@ -453,12 +460,30 @@ export default function AgentPopover({ page = false }) {
           />
         )}
       </header>
-      {scope && (
-        <div className="agent-scope" title="O que vai junto do seu pedido">
-          <Eye size={13} aria-hidden="true" />
-          <span>Vendo: {scope}</span>
-        </div>
-      )}
+      {scope &&
+        (scopeOff ? (
+          <div className="agent-scope off" title="O que está na tela não vai junto dos pedidos (volta ao mudar de página)">
+            <EyeOff size={13} aria-hidden="true" />
+            <span>Sem o que está na tela</span>
+            <button type="button" className="agent-scope-btn" onClick={() => hideScope(false)} title="Mandar de novo o que está na tela">
+              Mostrar
+            </button>
+          </div>
+        ) : (
+          <div className="agent-scope" title="O que vai junto do seu pedido">
+            <Eye size={13} aria-hidden="true" />
+            <span>Vendo: {scope}</span>
+            <button
+              type="button"
+              className="agent-scope-x"
+              onClick={() => hideScope(true)}
+              title="Não mandar o que está na tela (volta ao mudar de página)"
+              aria-label="Não mandar o que está na tela"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        ))}
 
       <div
         className="agent-list"
@@ -826,6 +851,39 @@ function ToolPill({ tool, working }) {
   );
 }
 
+/**
+ * O raciocínio do assistente (o resumo do pensamento que o modelo manda): uma linha do tempo discreta, diferente das
+ * pílulas das ferramentas. Aberta enquanto ele pensa; depois, recolhida numa linha ("Pensou em 3 passos") que abre.
+ */
+function ThinkingPart({ text, live }) {
+  const [open, setOpen] = useState(false);
+  const steps = text
+    .split(/\n{2,}/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!steps.length) return null;
+  const shown = live || open;
+  const label = live ? 'Pensando…' : `Pensou em ${steps.length} ${steps.length === 1 ? 'passo' : 'passos'}`;
+  return (
+    <div className={`agent-think${live ? ' pondering' : ''}${shown ? ' open' : ''}`}>
+      <button type="button" className="agent-think-head" onClick={() => !live && setOpen((o) => !o)} aria-expanded={shown} title={live ? 'O que o assistente está pensando' : shown ? 'Recolher o raciocínio' : 'Ver o raciocínio'}>
+        <Brain size={13} aria-hidden="true" />
+        <span>{label}</span>
+        {!live && <ChevronDown size={12} className="agent-think-chev" aria-hidden="true" />}
+      </button>
+      {shown && (
+        <ol className="agent-think-steps">
+          {steps.map((s, i) => (
+            <li key={i} className={live && i === steps.length - 1 ? 'now' : undefined}>
+              <RichText text={s} />
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
+
 function Bubble({ item, working = false }) {
   const me = useStore((s) => s.me);
   if (item.role === 'user') {
@@ -844,6 +902,8 @@ function Bubble({ item, working = false }) {
     if (p.kind === 'tool') {
       if (last?.kind === 'tools') last.list.push(p);
       else groups.push({ kind: 'tools', list: [p] });
+    } else if (p.kind === 'thinking' && last?.kind === 'thinking' && p.text) {
+      groups[groups.length - 1] = { ...last, text: `${last.text}\n\n${p.text}`, live: p.live };
     } else if (p.text) groups.push(p);
   }
   return (
@@ -853,7 +913,9 @@ function Bubble({ item, working = false }) {
       </span>
       <div className="agent-body">
         {groups.map((g, i) =>
-          g.kind === 'tools' ? (
+          g.kind === 'thinking' ? (
+            <ThinkingPart key={i} text={g.text} live={Boolean(g.live) && working} />
+          ) : g.kind === 'tools' ? (
             <ul key={i} className="agent-tools" aria-label="O que o assistente fez">
               {g.list.map((t, j) => (
                 <ToolPill key={j} tool={t} working={working} />

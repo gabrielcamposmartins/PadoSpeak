@@ -397,11 +397,13 @@ impl MusicManager {
             let to_load = if chan.current.is_none() { chan.advance().map(|t| (t, chan.generation)) } else { None };
             (count, first, to_load)
         };
+        // a fila estava parada: a primeira já começa a tocar (senão, ficou na fila)
+        let now = to_load.is_some();
         if let Some((track, generation)) = to_load {
             self.spawn_load(channel_id.to_string(), track, generation);
         }
         self.broadcast(channel_id);
-        Ok(json!({ "added": count, "title": first_title }))
+        Ok(json!({ "added": count, "title": first_title, "now": now }))
     }
 
     /// Resolve o áudio da faixa atual e começa a tocar; se falhar, pula para a próxima.

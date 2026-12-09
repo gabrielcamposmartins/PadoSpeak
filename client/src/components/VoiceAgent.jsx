@@ -7,7 +7,7 @@
  * - `useAgentVoice` + `AgentMicButton`: conversar por voz na janela do assistente.
  */
 import { useEffect, useRef, useState } from 'react';
-import { Sparkles, Mic, MicOff, LoaderCircle, Volume2, Volume1, VolumeX, Pause, Play, Zap, X, Ban, AudioLines, History, Square, CircleAlert } from 'lucide-react';
+import { Sparkles, Mic, MicOff, LoaderCircle, Volume2, Volume1, VolumeX, Pause, Play, Zap, X, Ban, AudioLines, History, Square, CircleAlert, MessagesSquare, ChevronDown, Check } from 'lucide-react';
 import { useStore } from '../store.js';
 import { startListening, playSpeech, stopSpeech, openMic } from '../lib/voiceAgent.js';
 import { requestContext } from '../lib/agentContext.js';
@@ -230,12 +230,16 @@ function CallSection({ health }) {
   const meId = useStore((s) => s.me?.id);
   const pausedMe = useStore((s) => Boolean(s.prefs.voiceAgentOff));
   const [now, setNow] = useState(Date.now());
+  // o histórico das conversas por voz (recolhido; abre no botão da barra)
+  const [histOpen, setHistOpen] = useState(false);
   useEffect(() => {
     if (!last) return undefined;
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, [last]);
   const soundsOnly = !(cfg?.enabled && cfg.ownerReady);
+  const histButton = <HistoryButton open={histOpen} onToggle={() => setHistOpen((o) => !o)} />;
+  const histPanel = histOpen && <VoiceHistory guildId={guildId} />;
   if (!cfg?.available || (soundsOnly && !(cfg.triggerCount > 0) && !cfg.musicVoice)) return null;
   const st = useStore.getState();
   const word = mine?.word || cfg.word;
@@ -255,6 +259,7 @@ function CallSection({ health }) {
             })()}
           </span>
           <span className="agent-top-actions">
+            {cfg.musicVoice && histButton}
             <HeardButton guildId={guildId} />
             <button
               type="button"
@@ -270,6 +275,7 @@ function CallSection({ health }) {
         {!pausedMe && (
           <div className="agent-top-hint">{cfg.musicVoice ? `Diga “${cfg.musicWords?.[0]?.word || 'toque'} <música>”` : 'Falar a frase de um gatilho dispara o evento dele'}</div>
         )}
+        {cfg.musicVoice && histPanel}
       </div>
     );
   }
@@ -302,6 +308,7 @@ function CallSection({ health }) {
               Parar
             </button>
           )}
+          {histButton}
           <HeardButton guildId={guildId} />
           {!pausedMe && <SpeechVolume />}
           {!pausedAll && !cfg.blockedMe && (
@@ -344,6 +351,118 @@ function CallSection({ health }) {
       {mine?.partial && !pausedAll && <div className="agent-top-heard">“{mine.partial}”</div>}
       {mine?.error && <div className="agent-top-note">{mine.error}</div>}
       {showLast && <Card who={plain(last.by?.displayName || 'Alguém')} ask={last.ask} state={last.state} text={last.text} stoppedBy={last.stoppedBy} word={last.word} />}
+      {histPanel}
+    </div>
+  );
+}
+
+/** O botão da barra que abre e recolhe o histórico das conversas por voz com o assistente. */
+function HistoryButton({ open, onToggle }) {
+  return (
+    <button
+      type="button"
+      className={`agent-top-btn icon hist${open ? ' on' : ''}`}
+      aria-expanded={open}
+      aria-label={open ? 'Recolher o histórico da conversa por voz' : 'Histórico da conversa por voz'}
+      title={open ? 'Recolher o histórico' : 'Histórico: as suas últimas 5 conversas por voz com o assistente'}
+      onClick={onToggle}
+    >
+      <MessagesSquare size={13} />
+      <ChevronDown size={11} className="hist-chev" />
+    </button>
+  );
+}
+
+/** Nomes curtos das ações que aparecem no histórico (o resto aparece pelo nome da ferramenta). */
+const TOOL_LABEL = {
+  music_search: 'buscou a música',
+  music_add: 'pôs na fila',
+  music_control: 'controlou a música',
+  call_user: 'ligou',
+  send_message: 'mandou mensagem',
+  create_channel: 'criou canal',
+  delete_channel: 'apagou canal',
+  web_search: 'pesquisou na internet',
+  search_internet: 'pesquisou na internet',
+  schedule_message: 'agendou mensagem',
+  schedule_action: 'agendou ação',
+  schedule_task: 'agendou tarefa',
+  update_channel: 'mudou o canal',
+  send_notification: 'mandou aviso',
+  voice_moderate: 'moderou a chamada',
+  music_favorite: 'favoritou a música',
+  music_move: 'mudou a fila',
+};
+/** As consultas (ler, listar) não aparecem como ações no histórico. */
+const isLookup = (name) => /^(list_|get_|read_|search_messages$|voice_channels$|music_queue$|music_favorites$|call_quality$)/.test(name || '');
+
+/**
+ * As últimas 5 conversas por voz com o assistente do servidor (o pedido ou a ação e a resposta), só as de quem olha;
+ * o dono do servidor escolhe de quem ver. Atualiza sozinho a cada conversa nova (`agent:server-log`).
+ */
+function VoiceHistory({ guildId }) {
+  const meId = useStore((s) => s.me?.id);
+  const tick = useStore((s) => s.agentLogTick?.[guildId] || 0);
+  const [who, setWho] = useState('');
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
+  useEffect(() => {
+    let alive = true;
+    useStore
+      .getState()
+      .api()
+      .get(`/api/agent/voice/guilds/${guildId}/history${who ? `?user=${encodeURIComponent(who)}` : ''}`)
+      .then((d) => alive && (setData(d), setError(null)))
+      .catch((e) => alive && setError(e.message));
+    return () => {
+      alive = false;
+    };
+  }, [guildId, who, tick]);
+  const people = data?.people || [];
+  const mineFirst = [{ id: meId, displayName: 'Você' }, ...people.filter((p) => p.id !== meId)];
+  const entries = data?.entries || [];
+  const time = (at) => new Date(at).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+  return (
+    <div className="agent-hist" role="region" aria-label="Histórico da conversa por voz">
+      <div className="agent-hist-head">
+        <span>{data?.owner && who && who !== meId ? `Últimas conversas de ${plain(data.user?.displayName || '?')}` : 'Suas últimas conversas por voz'}</span>
+        {data?.owner && mineFirst.length > 1 && (
+          <select value={who || meId} onChange={(e) => setWho(e.target.value === meId ? '' : e.target.value)} aria-label="De quem ver o histórico">
+            {mineFirst.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.id === meId ? 'Você' : plain(p.displayName)}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+      {error && <div className="agent-top-note">{error}</div>}
+      {!error && data && !entries.length && <div className="agent-hist-empty">Nenhuma conversa por voz com o assistente ainda.</div>}
+      {!data && !error && <div className="agent-hist-empty">Carregando…</div>}
+      <ol className="agent-hist-list">
+        {entries.map((e) => {
+          const acts = (e.tools || []).filter((t) => !isLookup(t.name));
+          return (
+          <li key={e.id} className={e.status === 'error' ? 'fail' : undefined}>
+            <div className="agent-hist-q">
+              <time>{time(e.at)}</time>
+              <span>“{e.question}”</span>
+            </div>
+            {acts.length > 0 && (
+              <div className="agent-hist-tools">
+                {acts.map((t, i) => (
+                  <span key={i} className={`agent-hist-tool${t.ok === false ? ' fail' : ''}`}>
+                    {t.ok === false ? <X size={10} /> : <Check size={10} />}
+                    {TOOL_LABEL[t.name] || t.name}
+                  </span>
+                ))}
+              </div>
+            )}
+            <div className="agent-hist-a">{e.answer || '—'}</div>
+          </li>
+          );
+        })}
+      </ol>
     </div>
   );
 }
@@ -356,7 +475,7 @@ function WindowSection({ health }) {
     <div className="agent-top-sec">
       <div className="agent-top-row">
         {w.state === 'thinking' || w.state === 'connecting' ? <LoaderCircle size={15} className="spin agent-top-ico" /> : <Mic size={15} className="agent-top-ico" />}
-        <span className="agent-top-label">{WINDOW_STATE[w.state] || WINDOW_STATE.listening}</span>
+        <span className="agent-top-label">{w.state === 'listening' && w.armed ? 'Pode falar o seu pedido' : WINDOW_STATE[w.state] || WINDOW_STATE.listening}</span>
         <HealthAlert health={health} />
         <span className="agent-top-actions">
           {w.state === 'speaking' && (
@@ -371,6 +490,7 @@ function WindowSection({ health }) {
           </button>
         </span>
       </div>
+      {w.wake && w.state === 'listening' && !w.armed && !w.partial && <div className="agent-top-hint">Diga “{w.word}” e o pedido</div>}
       {w.partial && <div className="agent-top-heard">“{w.partial}”</div>}
       {w.error && <div className="agent-top-note">{w.error}</div>}
       {w.ask && (w.state === 'thinking' || w.state === 'speaking') && <Card ask={w.ask} state={w.state === 'thinking' ? 'thinking' : 'speak'} text={w.reply} />}
@@ -758,11 +878,19 @@ export async function startWindowVoice() {
     if (!mine()) return;
     switch (ev.type) {
       case 'ready':
-        return setWin({ state: 'listening' });
+        // `wake`: só com a palavra de ativação (Configurações → Assistente), como no canal de voz
+        return setWin({ state: 'listening', wake: Boolean(ev.wake), word: ev.word || 'assistente', armed: false });
+      case 'wake':
+        return setWin({ wake: Boolean(ev.wake), word: ev.word || 'assistente', armed: false });
+      case 'armed':
+        // disse só a palavra: a próxima fala (em até 8 s, como no servidor) vira o pedido
+        clearTimeout(session.armTimer);
+        session.armTimer = setTimeout(() => mine() && setWin({ armed: false }), 8000);
+        return setWin({ armed: true });
       case 'partial':
         return setWin({ partial: ev.text });
       case 'final':
-        if (ev.command) return setWin({ partial: '', state: 'thinking', ask: ev.text, reply: '', error: null });
+        if (ev.command) return setWin({ partial: '', state: 'thinking', ask: ev.text, reply: '', error: null, armed: false });
         return setWin({ partial: '' });
       case 'thinking':
         return setWin({ state: 'thinking' });

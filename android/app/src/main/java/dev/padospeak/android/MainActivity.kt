@@ -393,7 +393,7 @@ class MainActivity : ComponentActivity() {
         // Fechou a janela (voltar, recentes): a página continua viva e conectada, e a próxima janela usa a
         // mesma, sem recarregar. Ela só acaba se o Android encerrar o processo.
         WebHost.context?.baseContext = applicationContext
-        web.webChromeClient = WebChromeClient()
+        web.webChromeClient = BackgroundChrome(applicationContext)
         super.onDestroy()
     }
 
