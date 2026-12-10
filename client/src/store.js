@@ -1908,6 +1908,13 @@ export function createConnStore({ key, kind, base, primary = false }) {
       saveStickerList(get());
       if (st?.url) forgetSticker(`${get().baseUrl}${st.url}`);
     },
+    /** Nome do sticker (2 a 10 letras ou números, sem repetir): `/nome` na caixa de mensagem manda ele. */
+    async renameSticker(id, name) {
+      const st = await api.patch(`/api/stickers/${id}`, { name });
+      set((s) => ({ stickers: (s.stickers || []).map((x) => (x.id === id ? { ...x, name: st.name } : x)) }));
+      saveStickerList(get());
+      return st;
+    },
     stickerBlob: (id) => api.blob(`/api/stickers/${id}/image`),
     /** A coleção sem guardar no estado (para copiar de uma conexão para outra). */
     listStickers: () => api.get('/api/stickers'),
@@ -3869,8 +3876,19 @@ export async function sendVoice(connKey, channelId, blob, durationMs, { onProgre
   return target.getState().sendMessage(channelId, `[voz:${info.id}:${Math.round(durationMs)}:${info.mime}]`, replyTo);
 }
 
+/** Conta um sticker mandado (os 3 mais usados ficam no alto da lista do "/"; guarda os 30 mais usados). */
+function countSticker(sticker) {
+  const key = sticker.emote ? `emote:${sticker.emote}` : sticker.id ? `id:${sticker.id}` : null;
+  if (!key) return;
+  const st = useStore.getState();
+  const use = { ...(st.prefs.stickerUse || {}) };
+  use[key] = (use[key] || 0) + 1;
+  st.setAppearance({ stickerUse: Object.fromEntries(Object.entries(use).sort((a, b) => b[1] - a[1]).slice(0, 30)) });
+}
+
 export async function sendSticker(connKey, channelId, sticker, { caption, replyTo } = {}) {
   const target = getConn(connKey);
+  countSticker(sticker);
   try {
     if (sticker.emote)
       return await target.getState().sendMessage(channelId, withCaption(`[sticker:emote:${sticker.emote}]`, caption), replyTo);

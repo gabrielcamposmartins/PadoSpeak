@@ -1,6 +1,6 @@
 // Stickers: janela de escolha (padrão Aero + coleção própria com GIFs) e a exibição na conversa.
 import { useEffect, useRef, useState } from 'react';
-import { ImagePlus, X, LoaderCircle, BookmarkPlus, BookmarkCheck } from 'lucide-react';
+import { ImagePlus, X, LoaderCircle, BookmarkPlus, BookmarkCheck, Pencil } from 'lucide-react';
 import { PointMenu, Item } from './VoiceMenus.jsx';
 import { useStore, useStickerHome, STICKER_RE } from '../store.js';
 import { EMOTES, Emote, Floating } from './Emotes.jsx';
@@ -11,6 +11,78 @@ import { stickerUrl, stickerUrlNow } from '../lib/stickerCache.js';
 /** Tamanho máximo de um sticker se o servidor não disser (o administrador do app escolhe no painel). */
 const MAX_BYTES = 2 * 1024 * 1024;
 const mbText = (bytes) => `${Math.round(bytes / 1024 / 1024)} MB`;
+
+/** Nome de sticker: 2 a 10 letras ou números (o servidor confere de novo). */
+export const STICKER_NAME_RE = /^[\p{L}\p{N}]{2,10}$/u;
+/** Palavras dos comandos da caixa de mensagem (`/pin 3`, `/da 3`…), que não podem ser nome de sticker. */
+export const STICKER_RESERVED = ['pin', 'da', 'nsfw', 'nfsw'];
+/** O que falta no nome digitado (ou `null` se está bom). */
+export function stickerNameError(name, list, id) {
+  if (!STICKER_NAME_RE.test(name)) return 'Use de 2 a 10 letras ou números, sem espaços nem símbolos.';
+  if (STICKER_RESERVED.includes(name.toLowerCase())) return 'Esse nome é de um comando: escolha outro.';
+  if ((list || []).some((x) => x.id !== id && x.name.toLowerCase() === name.toLowerCase())) return 'Você já tem um sticker com esse nome.';
+  return null;
+}
+
+/** Trocar o nome de um sticker da minha coleção (embaixo da grade). */
+function StickerRename({ sticker, list, onDone }) {
+  const home = useStickerHome();
+  const [name, setName] = useState(sticker.name);
+  const [error, setError] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const save = async () => {
+    const n = name.trim();
+    if (n === sticker.name) return onDone();
+    const e = stickerNameError(n, list, sticker.id);
+    if (e) return setError(e);
+    setBusy(true);
+    try {
+      await home.getState().renameSticker(sticker.id, n);
+      onDone();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form
+      className="sticker-rename"
+      onSubmit={(e) => {
+        e.preventDefault();
+        save();
+      }}
+    >
+      <label>
+        <span>Nome</span>
+        <span className="sticker-rename-input">
+          /
+          <input
+            autoFocus
+            value={name}
+            maxLength={10}
+            aria-label="Nome do sticker"
+            aria-invalid={Boolean(error)}
+            onChange={(e) => {
+              setName(e.target.value.replace(/[^\p{L}\p{N}]/gu, ''));
+              setError(null);
+            }}
+            onKeyDown={(e) => e.key === 'Escape' && (e.stopPropagation(), onDone())}
+          />
+        </span>
+      </label>
+      <button type="submit" className="btn" disabled={busy}>
+        Salvar
+      </button>
+      <button type="button" className="btn secondary" onClick={onDone}>
+        Cancelar
+      </button>
+      <small className={error ? 'sticker-rename-error' : ''} role={error ? 'alert' : undefined}>
+        {error || 'Digite /nome na caixa de mensagem para mandar este sticker.'}
+      </small>
+    </form>
+  );
+}
 
 /** `{ emote }` ou `{ id }` (e o texto que foi junto) se a mensagem for um sticker. */
 export function parseSticker(content) {
@@ -159,7 +231,9 @@ export function StickerPicker({ anchorRef, onPick, onClose }) {
   const base = home((s) => s.baseUrl);
   const [tab, setTab] = useState('padrao');
   const [busy, setBusy] = useState(false);
+  const [renaming, setRenaming] = useState(null); // id do sticker com o nome sendo trocado
   const fileRef = useRef(null);
+  const renamingSticker = renaming && (mine || []).find((x) => x.id === renaming);
 
   // A lista guardada aparece na hora; a do servidor chega por trás (uma vez por sessão).
   useEffect(() => {
@@ -211,8 +285,18 @@ export function StickerPicker({ anchorRef, onPick, onClose }) {
           {mine == null && <span className="sticker-hint">Carregando…</span>}
           {(mine || []).map((st) => (
             <div key={st.id} className="sticker-tile-wrap">
-              <button type="button" className="sticker-tile" title={st.name} aria-label={`Sticker ${st.name}`} onClick={() => onPick(st)}>
+              <button type="button" className="sticker-tile" title={`/${st.name}`} aria-label={`Sticker ${st.name}`} onClick={() => onPick(st)}>
                 <CachedImg className="sticker-thumb" src={`${base}${st.url}`} />
+                <span className="sticker-name">/{st.name}</span>
+              </button>
+              <button
+                type="button"
+                className="sticker-ren"
+                title="Trocar o nome"
+                aria-label={`Trocar o nome de ${st.name}`}
+                onClick={() => setRenaming(st.id)}
+              >
+                <Pencil size={10} />
               </button>
               <button
                 type="button"
@@ -235,8 +319,11 @@ export function StickerPicker({ anchorRef, onPick, onClose }) {
           />
         </div>
       )}
+      {tab === 'meus' && renamingSticker && (
+        <StickerRename key={renamingSticker.id} sticker={renamingSticker} list={mine} onDone={() => setRenaming(null)} />
+      )}
       <div className="popover-hint">
-        {tab === 'padrao' ? 'Clique para escolher (dá para escrever algo junto antes de mandar).' : `Seus stickers valem em todas as conversas · GIF animado também · até ${mbText(maxBytes)}.`}
+        {tab === 'padrao' ? 'Clique para escolher (dá para escrever algo junto antes de mandar).' : `Digite /nome na conversa para mandar · o lápis troca o nome · GIF animado também · até ${mbText(maxBytes)}.`}
       </div>
       {/* Abas embaixo: no celular ficam ao alcance do polegar. */}
       <div className="aero-tabs bottom" role="tablist" aria-label="Stickers">

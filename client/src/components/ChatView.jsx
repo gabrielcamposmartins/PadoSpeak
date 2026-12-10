@@ -23,8 +23,10 @@ import {
   PinOff,
   Star,
   ChartBar,
+  Slash,
 } from 'lucide-react';
-import { useStore, sendSticker, sendFile, sendVoice, usePerms, parsePoll, MISSED_CALL } from '../store.js';
+import { useStore, sendSticker, sendFile, sendVoice, usePerms, parsePoll, MISSED_CALL, useStickerHome } from '../store.js';
+import { parseSlash, parseChain, lastSlashToken, slashSuggestions, resolveEmote, unescapeSlash, findSticker, referenceNumbers } from '../lib/slash.js';
 import { FileView, UploadList, parseFile, parseVoice, isBlockedFile, VoiceNote, ExpiresTag } from './Files.jsx';
 import { StickerPicker, MessageSticker, parseSticker } from './Stickers.jsx';
 import FormatTools from './FormatTools.jsx';
@@ -37,7 +39,7 @@ import { addRecent } from '../lib/recent.js';
 import { magicOf, playMagic } from '../lib/magic.js';
 import { useConn, useConnKey } from './conn.jsx';
 import Avatar, { UserName, Orb, usePresence, useUser, colorClass, colorStyle } from './Avatar.jsx';
-import { RichText, FormattedText, plain, EmojiText, EmojiPicker, Floating, EMOTES, mentionsUser } from './Emotes.jsx';
+import { RichText, FormattedText, plain, EmojiText, EmojiPicker, Floating, EMOTES, Emote, mentionsUser } from './Emotes.jsx';
 import { useLayout, isTouch, isAndroid } from '../lib/layout.js';
 import { isAndroidApp } from '../lib/env.js';
 
@@ -351,7 +353,7 @@ function messageColor(author, guild) {
   return mine;
 }
 
-function MessageRow({ m, head, canEdit: canEditText, canDelete, canPin, onReply, me, receipt, color, guildId }) {
+function MessageRow({ m, head, canEdit: canEditText, canDelete, canPin, onReply, me, receipt, color, guildId, num }) {
   const sticker = parseSticker(m.content);
   const parsedFile = !sticker && parseFile(m.content);
   const voice = !sticker && !parsedFile && parseVoice(m.content);
@@ -479,6 +481,11 @@ function MessageRow({ m, head, canEdit: canEditText, canDelete, canPin, onReply,
       className={`msg${head ? ' head' : ''}${toolsOpen ? ' tools-open' : ''}${mentionsMe ? ' mentioned' : ''}`}
       {...longPress}
     >
+      {num != null && (
+        <span className="msg-num" title={`Mensagem ${num} (use nos comandos: /r ${num}, /f ${num}…)`}>
+          {num}
+        </span>
+      )}
       {isTouch && (
         <span className="swipe-reply" aria-hidden="true">
           <CornerUpLeft size={16} />
@@ -750,6 +757,7 @@ const sameMessage = (a, b) =>
   a.me === b.me &&
   a.color === b.color &&
   a.guildId === b.guildId &&
+  a.num === b.num &&
   receiptKey(a.receipt) === receiptKey(b.receipt);
 const Message = memo(MessageRow, sameMessage);
 
@@ -776,6 +784,29 @@ export default function ChatView({ channel, variant = 'channel' }) {
   const allMessages = useC((s) => s.messages[channel.id]) || EMPTY;
   const hiddenForMe = useC((s) => s.marks.hidden);
   const messages = useMemo(() => allMessages.filter((m) => !hiddenForMe[m.id]), [allMessages, hiddenForMe]);
+  // Número de cada mensagem (1 = a mais antiga carregada; avisos e chamadas perdidas não contam): aparece no
+  // começo da linha com "Numerar as mensagens" e é o dos comandos (/r 12, /f 12…).
+  const lineNumbers = useStore((s) => Boolean(s.prefs.lineNumbers));
+  // "real": 1 = a mais antiga carregada; "ref": a última (enviada ou recebida) é a 0, crescendo para cima
+  // (lib/slash.js `referenceNumbers`). Enquanto um comando é digitado, a 0 fica sendo a última de quando ele
+  // começou (`refAnchor`, logo abaixo da caixa de texto).
+  const lineMode = useStore((s) => (s.prefs.lineNumberMode === 'ref' ? 'ref' : 'real'));
+  const numbered = useMemo(() => messages.filter((m) => !m.notice && m.content !== MISSED_CALL), [messages]);
+  const [refAnchor, setRefAnchor] = useState(null);
+  const numOf = useMemo(
+    () =>
+      lineMode === 'ref'
+        ? referenceNumbers(
+            numbered.map((m) => m.id),
+            refAnchor,
+          )
+        : new Map(numbered.map((m, i) => [m.id, i + 1])),
+    [numbered, lineMode, refAnchor],
+  );
+  const msgOfNum = useMemo(() => {
+    const byId = new Map(numbered.map((m) => [m.id, m]));
+    return new Map([...numOf].map(([id, n]) => [n, byId.get(id)]));
+  }, [numOf, numbered]);
   const loaded = useC((s) => channel.id in s.messages);
   const loadFailed = useC((s) => Boolean(s.loadFailed[channel.id]));
   const hasMore = useC((s) => s.hasMore[channel.id]);
@@ -933,8 +964,7 @@ export default function ChatView({ channel, variant = 'channel' }) {
   }
 
   /** Envia os anexos (um de cada vez; o texto vai junto com o primeiro). */
-  async function sendAttachments(items, caption) {
-    const replyTo = reply?.id;
+  async function sendAttachments(items, caption, replyTo = reply?.id) {
     setReply(null);
     stickToBottom.current = true;
     let text = caption;
@@ -1053,6 +1083,13 @@ export default function ChatView({ channel, variant = 'channel' }) {
     if (el) prevHeight.current = el.scrollHeight;
   };
 
+  // Números de referência: começou a digitar um comando, a 0 fica parada na última mensagem de agora.
+  const commandStarted = text.startsWith('/');
+  useEffect(() => {
+    setRefAnchor(commandStarted ? numbered[numbered.length - 1]?.id ?? null : null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [commandStarted, channel.id]);
+
   const onScroll = () => {
     const el = listRef.current;
     const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
@@ -1084,7 +1121,15 @@ export default function ChatView({ channel, variant = 'channel' }) {
   };
 
   async function send() {
-    const content = text.trim();
+    let content = text.trim();
+    if (content.startsWith('/')) {
+      // os stickers precisam estar carregados para saber se "/palavra" é um sticker
+      const home = stickerHomeConn.getState();
+      const list = home.stickers ?? (await home.loadStickers().then(() => stickerHomeConn.getState().stickers).catch(() => null)) ?? [];
+      const chain = parseChain(content, (w) => Boolean(findSticker(w, list, EMOTES)));
+      if (chain && (await runSlash(chain))) return;
+    }
+    content = unescapeSlash(content);
     if (attach.length) {
       const big = oversized(attach, useC.getState().config, dm);
       if (big.length) return useStore.getState().notify(`${big.map((f) => f.name).join(', ')} é grande demais para enviar.`);
@@ -1102,6 +1147,167 @@ export default function ChatView({ channel, variant = 'channel' }) {
     setReply(null);
     const ok = await useC.getState().sendMessage(channel.id, content, replyTo);
     if (!ok) setText(content);
+  }
+
+  // ---------- Comandos com "/" ----------
+  const stickerHomeConn = useStickerHome();
+  const myStickers = stickerHomeConn((s) => s.stickers);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [slashOff, setSlashOff] = useState(false); // Esc fechou a lista (até apagar a barra)
+  const stickerUse = useStore((s) => s.prefs.stickerUse);
+  const slashItems = useMemo(
+    () => (slashOff ? [] : slashSuggestions(text, { mine: myStickers, builtins: EMOTES, use: stickerUse })),
+    [text, myStickers, slashOff, stickerUse],
+  );
+  useEffect(() => {
+    setSlashIndex(0);
+    if (!text.startsWith('/')) setSlashOff(false);
+    // a coleção de stickers chega ao digitar a barra (para /nome)
+    if (text === '/' && stickerHomeConn.getState().stickers == null) stickerHomeConn.getState().loadStickers().catch(() => {});
+  }, [text, stickerHomeConn]);
+  const isStickerWord = (w) => Boolean(findSticker(w, myStickers || [], EMOTES));
+  /** Dica do comando que está sendo escrito ("/r 3 …", também o segundo de "/gato /r "): o que ele faz. */
+  const slashHint = useMemo(() => {
+    if (!text.startsWith('/')) return null;
+    const segs = text.split(/(?=(?:^|\s)\/)/);
+    const last = segs[segs.length - 1].trimStart();
+    const p = /^\/(\S+)\s/.test(last) ? parseSlash(last) : null;
+    return p?.action ? `/${p.action.cmd} ${p.action.args} · ${p.action.label}` : null;
+  }, [text]);
+  const notify = (msg, kind) => useStore.getState().notify(msg, kind);
+  /**
+   * Escolheu na lista: completa o comando (falta o número) ou o sticker. Sticker sozinho vai para cima da
+   * caixa; depois de outro comando (`/r 3 /ga…`), o nome entra no texto para os dois irem juntos.
+   */
+  const pickSlash = (item) => {
+    if (!item) return;
+    const tok = lastSlashToken(text, isStickerWord);
+    if (item.sticker && !tok?.prefix) {
+      setText('');
+      addAttach([{ kind: 'sticker', sticker: item.sticker }]);
+      return;
+    }
+    const el = inputRef.current;
+    const typed = tok ? tok.query.length + 1 : text.length;
+    const word = item.sticker ? `/${item.name} ` : `/${item.action.cmd} `;
+    if (el?.replaceBeforeCaret) el.replaceBeforeCaret(typed, word);
+    else setText(text.slice(0, text.length - typed) + word);
+    requestAnimationFrame(() => el?.focus?.());
+  };
+  const slashKey = (e) => {
+    // Esc fecha a lista (e a dica do comando) até apagar a barra
+    if (e.key === 'Escape' && !slashOff && (slashItems.length || slashHint)) {
+      e.preventDefault();
+      e.stopPropagation();
+      setSlashOff(true);
+      return true;
+    }
+    if (!slashItems.length) return false;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const d = e.key === 'ArrowDown' ? 1 : -1;
+      setSlashIndex((i) => (i + d + slashItems.length) % slashItems.length);
+      return true;
+    }
+    if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+      // Enter com o nome inteiro de um sticker já digitado manda direto (o envio cuida); senão, completa.
+      const tok = lastSlashToken(text, isStickerWord);
+      if (e.key === 'Enter' && tok?.query && isStickerWord(tok.query)) return false;
+      e.preventDefault();
+      pickSlash(slashItems[slashIndex] || slashItems[0]);
+      return true;
+    }
+    return false;
+  };
+  const missing = (n) =>
+    notify(
+      `Não há a mensagem ${n} nesta conversa${lineNumbers ? '' : ' (ligue “Numerar as mensagens” em Configurações → Funcionalidade para ver os números)'}.`,
+      'info',
+    );
+  /**
+   * Faz um ou mais comandos seguidos (`/r 3 /gato legenda`: responde à 3 com o sticker). Confere tudo antes
+   * (números, permissões, emoticons) e só então faz: as ações nas mensagens, e por último a mensagem — os
+   * stickers (o texto vai de legenda no primeiro) ou o texto, respondendo se houver `/r`. `true`: era comando.
+   */
+  async function runSlash(chain) {
+    if (chain.error) {
+      notify(chain.error, 'info');
+      return true;
+    }
+    const st = useC.getState();
+    const plan = [];
+    let replyTarget = null;
+    const stickers = [];
+    for (const c of chain.cmds) {
+      if (c.word) {
+        const found = findSticker(c.word, stickerHomeConn.getState().stickers || [], EMOTES);
+        if (found) stickers.push(found);
+        continue;
+      }
+      const target = msgOfNum.get(c.n);
+      if (!target) return missing(c.n), true;
+      const cmd = c.action.cmd;
+      if (cmd === 'r') replyTarget = target;
+      else if (cmd === 'p' && !canPin) return notify('Você não tem permissão para fixar mensagens neste canal.'), true;
+      else if (cmd === 'da' && target.author.id !== me.id && !isAdmin)
+        return notify('Só quem escreveu (ou um administrador) pode excluir para todos.'), true;
+      else if (cmd === 'nsfw') {
+        const f = parseFile(target.content);
+        if (!f || !/^(image|video)\//.test(f.mime)) return notify('Só fotos e vídeos podem ser marcados como NSFW.', 'info'), true;
+        if (f.nsfw) return notify('Quem enviou já marcou essa mensagem como NSFW.', 'info'), true;
+      } else if (cmd === 'e') {
+        const code = resolveEmote(c.emote, EMOTES);
+        if (!code) return notify(`Emoticon “${c.emote}” não encontrado: use o código (:) (y) (L)…), o nome ou um emoji.`, 'info'), true;
+        plan.push({ cmd, n: c.n, target, code });
+        continue;
+      }
+      if (cmd !== 'r') plan.push({ cmd, n: c.n, target });
+    }
+    const original = text;
+    setText('');
+    for (const a of plan) {
+      const { target, n } = a;
+      if (a.cmd === 'f') {
+        const on = !st.marks.star?.[target.id];
+        await st.setMark('star', target.id, on);
+        notify(on ? `Mensagem ${n} nas favoritas.` : `Mensagem ${n} tirada das favoritas.`, 'info');
+      } else if (a.cmd === 'p') await st.setPin(target.id, !target.pinned);
+      else if (a.cmd === 'nsfw') await st.setMark('nsfw', target.id, !st.marks.nsfw[target.id]);
+      else if (a.cmd === 'd') {
+        await st.setMark('hidden', target.id, true);
+        notify(`Mensagem ${n} excluída para você.`, 'info');
+      } else if (a.cmd === 'da') await st.deleteMessage(target.id);
+      else if (a.cmd === 'e') {
+        const had = Boolean(target.reactions?.find((r) => r.emoji === a.code)?.users.includes(me.id));
+        if (!had) countReaction(a.code);
+        await st.reactMessage(target.id, a.code, !had);
+      }
+    }
+    const body = unescapeSlash(chain.text);
+    const replyTo = replyTarget?.id ?? reply?.id;
+    // Com anexos acima da caixa: os stickers dos comandos vão junto, e o texto é a legenda.
+    if (attach.length) {
+      const items = [...attach, ...stickers.map((sticker) => ({ kind: 'sticker', sticker }))];
+      setAttach([]);
+      await sendAttachments(items, body, replyTo);
+      return true;
+    }
+    if (stickers.length || body) {
+      setReply(null);
+      stickToBottom.current = true;
+      let caption = body;
+      let ok = true;
+      for (const sticker of stickers) {
+        ok = (await sendSticker(connKey, channel.id, sticker, { caption, replyTo })) !== false && ok;
+        caption = '';
+      }
+      if (!stickers.length) ok = await st.sendMessage(channel.id, body, replyTo);
+      if (!ok && !plan.length) setText(original);
+      return true;
+    }
+    // só "/r 3": abre "Respondendo a" para escrever (ou mandar um anexo)
+    if (replyTarget) startReply(replyTarget);
+    return true;
   }
 
   // Menção: "@" seguido do começo do nome, logo antes do cursor, abre a lista de membros.
@@ -1198,7 +1404,7 @@ export default function ChatView({ channel, variant = 'channel' }) {
   const placeholder = dm ? `Conversar com ${channel.name}` : `Conversar em #${channel.name}`;
 
   const log = (
-    <div className="messages" ref={listRef} onScroll={onScroll} onLoadCapture={onMediaLoad}>
+    <div className={`messages${lineNumbers ? ' numbered' : ''}`} ref={listRef} onScroll={onScroll} onLoadCapture={onMediaLoad}>
       {startIdx > 0 ? (
         <button className="btn secondary load-more" onClick={showOlder}>
           Mostrar mensagens anteriores
@@ -1305,6 +1511,7 @@ export default function ChatView({ channel, variant = 'channel' }) {
               receipt={receiptOf(m)}
               color={messageColor(users[m.author.id] || m.author, guild)}
               guildId={guild?.id}
+              num={lineNumbers ? numOf.get(m.id) : undefined}
             />
           </Fragment>
         );
@@ -1324,6 +1531,7 @@ export default function ChatView({ channel, variant = 'channel' }) {
       onChange={onChange}
       onKeyDown={(e) => {
         if (mentionKey(e)) return;
+        if (slashKey(e)) return;
         if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
           e.preventDefault();
           send();
@@ -1460,6 +1668,54 @@ export default function ChatView({ channel, variant = 'channel' }) {
               )}
             </button>
           ))}
+        </div>
+      )}
+      {!mention && slashItems.length > 0 && (
+        <div className="mention-pick slash-pick" role="listbox" aria-label="Comandos e stickers">
+          <div className="mention-pick-head">Comandos e stickers</div>
+          {slashItems.map((it, i) => (
+            <button
+              key={it.key}
+              type="button"
+              role="option"
+              aria-selected={i === slashIndex}
+              className={i === slashIndex ? 'on' : ''}
+              onMouseDown={(e) => e.preventDefault()}
+              onMouseEnter={() => setSlashIndex(i)}
+              onClick={() => pickSlash(it)}
+            >
+              {it.sticker ? (
+                <>
+                  {it.sticker.emote ? (
+                    <span className="sp-sticker" aria-hidden="true">
+                      <Emote code={it.sticker.emote} size={24} />
+                    </span>
+                  ) : (
+                    <img className="sp-sticker" src={`${stickerHomeConn.getState().baseUrl}${it.sticker.url}`} alt="" />
+                  )}
+                  <span className="mp-name">/{it.name}</span>
+                  <small className={it.top ? 'sp-top' : ''}>{it.top ? '★ mais usado' : it.sticker.emote ? 'sticker padrão' : 'sticker'}</small>
+                </>
+              ) : (
+                <>
+                  <span className="mp-all sp-cmd" aria-hidden="true">
+                    <Slash size={12} />
+                  </span>
+                  <span className="mp-name">
+                    /{it.action.cmd}
+                    {it.action.aliases ? ` (/${it.action.aliases.join(', /')})` : ''} <i className="sp-args">{it.action.args}</i>
+                  </span>
+                  <small>{it.action.label}</small>
+                </>
+              )}
+            </button>
+          ))}
+          {!lineNumbers && <div className="slash-tip">O nº é o da mensagem: ligue “Numerar as mensagens” em Configurações → Funcionalidade.</div>}
+        </div>
+      )}
+      {!mention && !slashItems.length && !slashOff && slashHint && (
+        <div className="slash-hint" aria-live="polite">
+          {slashHint}
         </div>
       )}
       {aaBtn}

@@ -174,7 +174,7 @@ object Notifier {
             // O texto digitado chega dentro do PendingIntent: precisa ser mutável.
             PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0),
         )
-        val replyAction = NotificationCompat.Action.Builder(0, ctx.getString(R.string.reply), reply)
+        val replyAction = NotificationCompat.Action.Builder(R.drawable.ic_car_reply, ctx.getString(R.string.reply), reply)
             .addRemoteInput(RemoteInput.Builder(KEY_REPLY).setLabel(ctx.getString(R.string.reply_hint)).build())
             .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
             .setShowsUserInterface(false)
@@ -189,7 +189,7 @@ object Notifier {
                 .putExtra(CallActionReceiver.EXTRA_KEY, key),
             IMMUTABLE,
         )
-        val readAction = NotificationCompat.Action.Builder(0, ctx.getString(R.string.mark_read), read)
+        val readAction = NotificationCompat.Action.Builder(R.drawable.ic_car_chat, ctx.getString(R.string.mark_read), read)
             .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_MARK_AS_READ)
             .setShowsUserInterface(false)
             .build()

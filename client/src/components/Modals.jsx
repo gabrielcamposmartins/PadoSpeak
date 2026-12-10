@@ -1762,6 +1762,8 @@ function SettingsModal({ close, tab: startTab, focus }) {
   const hasServer = useStore((s) => Boolean(s.me));
   const myBackground = prim((s) => s.myBackground);
   const receipts = useStore((s) => s.prefs.receipts) || {};
+  const lineNumbers = useStore((s) => Boolean(s.prefs.lineNumbers));
+  const lineMode = useStore((s) => (s.prefs.lineNumberMode === 'ref' ? 'ref' : 'real'));
   const setReceipts = (patch) => useStore.getState().setAppearance({ receipts: { ...receipts, ...patch } });
 
   useEffect(() => {
@@ -1961,6 +1963,44 @@ function SettingsModal({ close, tab: startTab, focus }) {
             {gameOverlay && <GameBlocklist kind="overlay" />}
           </>
         )}
+        <div className="settings-sec">Conversas</div>
+        <label className="checkbox">
+          <input
+            type="checkbox"
+            checked={lineNumbers}
+            onChange={(e) => useStore.getState().setAppearance({ lineNumbers: e.target.checked })}
+          />
+          <span>
+            Numerar as mensagens
+            <small className="check-hint">
+              Mostra um número discreto no começo de cada mensagem. Use nos comandos da caixa de mensagem: /r 12 responde,
+              /f 12 favorita, /p 12 fixa, /nsfw 12 borra, /d 12 exclui para você, /da 12 exclui para todos e /e 12 :) reage.
+            </small>
+          </span>
+        </label>
+        <div className="gs-radios line-modes" role="radiogroup" aria-label="Como numerar as mensagens">
+          {[
+            ['real', 'Usar contagem real', 'A mais antiga carregada é a 1, e a contagem desce até a mais nova.'],
+            [
+              'ref',
+              'Usar números de referência',
+              'A última mensagem (enviada ou recebida) é a 0, e a contagem cresce para cima até “Carregar mensagens anteriores”. Enquanto você digita um comando, os números não mudam.',
+            ],
+          ].map(([v, l, hint]) => (
+            <label key={v} className="radio-line">
+              <input
+                type="radio"
+                name="line-mode"
+                checked={lineMode === v}
+                onChange={() => useStore.getState().setAppearance({ lineNumberMode: v })}
+              />
+              <span>
+                {l}
+                <small className="check-hint">{hint}</small>
+              </span>
+            </label>
+          ))}
+        </div>
         <div className="settings-sec">Vistos nas mensagens</div>
         <label className="checkbox">
           <input type="checkbox" checked={receipts.show !== false} onChange={(e) => setReceipts({ show: e.target.checked })} />
