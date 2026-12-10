@@ -1,5 +1,15 @@
 <!-- Notas de atualização mostradas no app (botão "!" no Início). A versão mais nova fica no topo. -->
 
+## 1.25.0 — 10/12/2026
+
+### Novidades
+- **Comandos na caixa de mensagem**: digite “/” para ver a lista. /r 12 responde à mensagem 12 (com texto depois, já manda a resposta), /f 12 favorita, /p 12 fixa, /nsfw 12 borra uma foto ou vídeo só para você, /d 12 exclui para você, /da 12 exclui para todos e /e 12 :) reage. Dá para juntar comandos: /r 12 /gato responde com um sticker.
+- **Numerar as mensagens** (Configurações → Funcionalidade → Conversas): um número discreto no começo de cada mensagem, numa faixa clara na cor do sistema — é o número dos comandos. Escolha a contagem real (a mais antiga é a 1) ou os números de referência (a última mensagem é a 0).
+- **Nome dos stickers**: cada sticker seu tem um nome de 2 a 10 letras ou números (o lápis em “Meus stickers” troca). Digite /nome para mandar; os stickers que vêm no app também valem (/coracao, /sorriso…), e os 3 que você mais usa aparecem no alto da lista.
+
+### Correções
+- **Android Auto**: ajustes para o PadoSpeak aparecer em mais versões do Android Auto e para as mensagens serem lidas e respondidas no carro.
+
 ## 1.24.0 — 09/12/2026
 
 ### Novidades
