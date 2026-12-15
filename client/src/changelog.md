@@ -1,5 +1,14 @@
 <!-- Notas de atualização mostradas no app (botão "!" no Início). A versão mais nova fica no topo. -->
 
+## 1.26.0 — 15/12/2026
+
+### Novidades
+- **Transmitir a tela pelo celular**: no app do Android, o botão de transmitir a tela agora funciona, com o som dos outros apps junto. Para parar, use o botão da chamada ou o da notificação.
+
+### Correções
+- **Quedas no canal de voz**: em alguns aparelhos (principalmente os mais lentos) a ligação de áudio podia entrar num ciclo de reconexões e a pessoa caía e voltava do canal sem parar. Isso não acontece mais.
+- **Menos uso de processador e de placa de vídeo**: fotos de perfil animadas ficam paradas e só animam com o mouse por cima, e stickers e GIFs animados param enquanto o app está em segundo plano. Com fotos animadas na tela, o app gastava até 30 vezes mais placa de vídeo, mesmo parado.
+
 ## 1.25.0 — 10/12/2026
 
 ### Novidades
