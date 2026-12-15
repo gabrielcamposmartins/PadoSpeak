@@ -1954,6 +1954,21 @@ fn take_busy(user_id: &str) -> ApiResult<BusyGuard> {
     Ok(BusyGuard(user_id.to_string()))
 }
 
+/// Até quanto um pedido novo espera a vez quando outro da mesma pessoa ainda roda (uma tarefa agendada guardando o
+/// resumo, um pedido por voz terminando). Antes, o pedido novo era recusado na hora e a mensagem se perdia.
+const BUSY_WAIT: Duration = Duration::from_secs(20);
+
+async fn wait_busy(user_id: &str) -> ApiResult<BusyGuard> {
+    let until = tokio::time::Instant::now() + BUSY_WAIT;
+    loop {
+        match take_busy(user_id) {
+            Ok(g) => return Ok(g),
+            Err(e) if tokio::time::Instant::now() >= until => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_millis(400)).await,
+        }
+    }
+}
+
 async fn send(State(app): AppState, AuthUser(me, token): AuthUser, Json(body): Json<SendBody>) -> ApiResult<Json<Value>> {
     require_access(&app, &me).await?;
     let text = body.text.trim().chars().take(MAX_TEXT).collect::<String>();
@@ -1961,7 +1976,7 @@ async fn send(State(app): AppState, AuthUser(me, token): AuthUser, Json(body): J
         return Err(bad("Escreva o que você quer"));
     }
     let using = resolve(&app, &me).await?.ok_or_else(not_configured)?;
-    let guard = take_busy(&me.id)?;
+    let guard = wait_busy(&me.id).await?;
     let turns = load_turns(&app, &me.id).await?;
     if turns.len() as i64 >= MAX_TURNS {
         return Err(bad("Esta conversa ficou longa demais: comece uma nova"));
@@ -1992,7 +2007,7 @@ struct ConfirmBody {
 async fn confirm(State(app): AppState, AuthUser(me, token): AuthUser, Json(body): Json<ConfirmBody>) -> ApiResult<Json<Value>> {
     require_access(&app, &me).await?;
     let using = resolve(&app, &me).await?.ok_or_else(not_configured)?;
-    let guard = take_busy(&me.id)?;
+    let guard = wait_busy(&me.id).await?;
     let turns = load_turns(&app, &me.id).await?;
     let calls = pending_calls(&turns);
     if calls.is_empty() {
@@ -2060,7 +2075,7 @@ pub async fn ask_by_voice(app: &Arc<App>, me: &User, token: &str, text: &str, at
         return Err("Não entendi o pedido.".into());
     }
     let using = resolve_voice(app, me).await.map_err(|e| e.1)?.ok_or("O assistente ainda não foi configurado.")?;
-    let guard = take_busy(&me.id).map_err(|e| e.1)?;
+    let guard = wait_busy(&me.id).await.map_err(|e| e.1)?;
     let turns = load_turns(app, &me.id).await.map_err(|e| e.1)?;
     if turns.len() as i64 >= MAX_TURNS {
         return Err("Esta conversa ficou longa demais: comece uma nova na janela do assistente.".into());
@@ -2129,7 +2144,7 @@ async fn confirm_by_voice(app: &Arc<App>, me: &User, token: &str, approve: bool)
         return Err("Você não tem acesso ao assistente.".into());
     }
     let using = resolve_voice(app, me).await.map_err(|e| e.1)?.ok_or("O assistente ainda não foi configurado.")?;
-    let guard = take_busy(&me.id).map_err(|e| e.1)?;
+    let guard = wait_busy(&me.id).await.map_err(|e| e.1)?;
     let calls = pending_calls(&load_turns(app, &me.id).await.map_err(|e| e.1)?);
     if calls.is_empty() {
         return Err("Não havia nada esperando confirmação.".into());
@@ -2351,13 +2366,16 @@ async fn server_loop(
     };
     let who = crate::models::plain_text(&me.display_name);
     let place = if ask.voice {
-        let ready = crate::voice_models::CANNED.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", ");
+        let ready = crate::voice_models::CANNED_MUSIC.iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(", ");
         format!(
-            "no canal de voz \"{}\", e a resposta vai ser falada para todos da chamada. Quando o pedido for uma ação (criar ou \
-             apagar canal, tocar, pausar ou pular música, mandar mensagem, agendar, ligar…), responda só com a confirmação, \
-             simples, curta e objetiva, sem explicar o que fez: de preferência exatamente uma destas frases, que já têm a voz \
-             pronta: {ready}. Quando for um pedido de informação, responda direto em uma ou duas frases curtas, sem introdução, \
-             sem repetir o pedido e sem perguntar de volta o que não for preciso. Sempre sem markdown, listas, links ou emojis",
+            "no canal de voz \"{}\", e a resposta vai ser falada para todos da chamada. Responda em uma ou duas frases curtas \
+             e naturais, sem introdução, sem repetir o pedido e sem perguntar de volta o que não for preciso. Quando for uma \
+             pergunta ou um pedido de informação, responda com a informação de fato: se pesquisou na web, diga o que \
+             encontrou (os nomes, números, datas ou o resultado que respondem à pergunta), nunca só \"Pronto.\" ou \"Feito.\". \
+             Só nas ações com música (tocar, pôr na fila, pausar, retomar ou pular música, limpar a fila, mudar o volume) \
+             confirme com exatamente uma destas frases, que já têm a voz pronta: {ready}. Nas outras ações (criar ou apagar \
+             canal, mandar mensagem, agendar, ligar…), confirme em poucas palavras o que foi feito, sem explicar como. \
+             Sempre sem markdown, listas, links ou emojis",
             crate::models::plain_text(&ask.channel_name)
         )
     } else {
@@ -2378,8 +2396,9 @@ async fn server_loop(
     } else {
         format!(
             "Não há cartão de confirmação: antes de mandar mensagens ou avisos em nome de {who}, apagar, editar mensagens, \
-             mudar o servidor, canais, permissões ou cargos, ou sair de um servidor, diga o que vai fazer e pergunte; só faça \
-             quando {who} confirmar no pedido seguinte."
+             mudar o servidor, canais, permissões ou cargos, ou sair de um servidor, diga o que vai fazer e termine a resposta \
+             com a pergunta (com \"?\" no fim); só faça quando {who} confirmar no pedido seguinte. A resposta de {who} chega \
+             sem precisar chamar você de novo: um \"sim\", \"pode\" ou \"manda\" confirma; \"não\" cancela."
         )
     };
     let note = format!(
@@ -2409,7 +2428,9 @@ async fn server_loop(
     let mut container: Option<String> = None;
     let mut said = String::new();
     let mut done = false;
-    for _ in 0..MAX_STEPS {
+    // se pesquisou na web (a pesquisa da API ou a do app)
+    let mut searched = false;
+    let build = |messages: &Vec<Value>, tools: &Vec<Value>, container: &Option<String>| {
         let mut req = json!({
             "model": using.model,
             "max_tokens": 8000,
@@ -2420,9 +2441,13 @@ async fn server_loop(
             "output_config": { "effort": if ask.voice { "low" } else { "medium" } },
             "fallbacks": "default",
         });
-        if let Some(c) = &container {
+        if let Some(c) = container {
             req["container"] = json!(c);
         }
+        req
+    };
+    for _ in 0..MAX_STEPS {
+        let mut req = build(&messages, &tools, &container);
         // a pesquisa recusada: tenta a versão básica e, se também não der, a do próprio app
         let res = loop {
             match llm::call(&http, using, &req).await {
@@ -2454,6 +2479,7 @@ async fn server_loop(
         }
         // as pesquisas que a própria API fez (web_search) também vão para o registro
         for b in blocks(&content).filter(|b| b["type"] == "server_tool_use") {
+            searched = true;
             trace.lock().unwrap().push(trace_tool(b["name"].as_str().unwrap_or("web_search"), &b["input"], None));
         }
         messages.push(json!({ "role": "assistant", "content": content }));
@@ -2471,6 +2497,7 @@ async fn server_loop(
         let mut results = Vec::new();
         for b in blocks(&content).filter(|b| b["type"] == "tool_use") {
             let name = b["name"].as_str().unwrap_or_default();
+            searched |= agent_web::is_tool(name);
             let r = run_tool(app, me, token, &ctx, using.own, &mut own_web, name, &b["input"]).await;
             trace.lock().unwrap().push(trace_tool(name, &b["input"], Some(&r)));
             results.push(tool_result(&b["id"], r));
@@ -2479,6 +2506,18 @@ async fn server_loop(
     }
     if !done {
         return Err("o assistente parou depois de muitos passos seguidos".into());
+    }
+    // na chamada, uma pergunta respondida com a pesquisa não pode acabar em "Pronto.": pede a resposta de fato (uma vez)
+    if ask.voice && searched && bare_confirmation(&said) {
+        messages.push(json!({ "role": "user", "content": [{ "type": "text", "text":
+            "Responda à pergunta com o que a pesquisa encontrou, em uma ou duas frases curtas para serem faladas." }] }));
+        if let Ok(res) = llm::call(&http, using, &build(&messages, &tools, &container)).await {
+            record_usage(app, &owner.id, using.own, &res).await;
+            let (t, _) = answer_text(&res["content"]);
+            if res["stop_reason"] == "end_turn" && !t.is_empty() {
+                said = t;
+            }
+        }
     }
     // guarda só os textos (sem as ferramentas, que cada provedor guarda de um jeito)
     {
@@ -2494,6 +2533,12 @@ async fn server_loop(
         }
     }
     Ok(said)
+}
+
+/// Uma resposta que só confirma ("Pronto.", "Feito."), sem dizer nada.
+fn bare_confirmation(said: &str) -> bool {
+    let t = said.trim().trim_end_matches(['.', '!']).to_lowercase();
+    matches!(t.as_str(), "" | "pronto" | "feito" | "ok" | "certo" | "tudo certo")
 }
 
 fn not_configured() -> ApiError {
@@ -3950,7 +3995,8 @@ pub(crate) async fn execute(app: &Arc<App>, me: &User, token: &str, ctx: &Ctx, n
             Ok(json!(format!("Medido no aparelho da pessoa há {age} s.\n\n{}", mask_addresses(&report))))
         }
         "send_message" => {
-            let content = need(input, "content")?;
+            // alguns modelos mandam o texto com outro nome
+            let content = need(input, "content").or_else(|e| need(input, "text").or_else(|_| need(input, "message")).map_err(|_| e))?;
             let channel = if text_of(input, "channel_id").is_some() {
                 id_of(input, "channel_id")?
             } else {
@@ -5083,6 +5129,15 @@ mod tests {
             local: None,
             tuning: llm::Tuning::default(),
         }
+    }
+
+    #[test]
+    fn confirmacao_sem_resposta() {
+        assert!(bare_confirmation(""));
+        assert!(bare_confirmation("Pronto."));
+        assert!(bare_confirmation(" Feito! "));
+        assert!(!bare_confirmation("O Brasil ganhou de 2 a 1."));
+        assert!(!bare_confirmation("Música na fila."));
     }
 
     #[test]

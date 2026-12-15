@@ -1799,7 +1799,8 @@ impl Hub {
                 );
                 // @assistente: o assistente do servidor responde no canal (se o servidor ligou)
                 if !is_poll {
-                    crate::voice_agent::on_text_message(app, &ch.guild_id, &ch.id, user, &msg.id, &msg.content);
+                    let to_bot = msg.reply.as_ref().is_some_and(|r| r.author_id == crate::voice_agent::BOT_ID);
+                    crate::voice_agent::on_text_message(app, &ch.guild_id, &ch.id, user, &msg.id, &msg.content, to_bot);
                 }
                 // Push para quem pediu aviso das mensagens deste canal (ou foi citado com @).
                 if app.push.is_some() {
@@ -2495,7 +2496,7 @@ impl Hub {
                 };
                 match op {
                     "sfu:join" => {
-                        backend.cmd("join", json!({ "conn": conn_id, "room": room }));
+                        backend.cmd("join", json!({ "conn": conn_id, "room": room, "session": str_field("session") }));
                         Some(json!({ "ok": true }))
                     }
                     "sfu:publish" => {
@@ -2504,7 +2505,10 @@ impl Hub {
                         Some(backend.publish(json!({ "conn": conn_id, "sdp": sdp, "tracks": tracks })).await)
                     }
                     "sfu:answer" => {
-                        backend.cmd("answer", json!({ "conn": conn_id, "sdp": d.get("sdp").cloned().unwrap_or(Value::Null) }));
+                        backend.cmd(
+                            "answer",
+                            json!({ "conn": conn_id, "sdp": d.get("sdp").cloned().unwrap_or(Value::Null), "session": str_field("session") }),
+                        );
                         None
                     }
                     "sfu:want" => {

@@ -1264,13 +1264,58 @@ pub fn text_mention(content: &str) -> Option<String> {
     found.then(|| out.trim_matches(|c: char| c == ',' || c == ':' || c.is_whitespace()).replace(" ,", "").to_string())
 }
 
-/// Uma mensagem nova num canal de texto de servidor (veja `Hub::handle`, `message:send`): com @assistente e a opção
-/// ligada no servidor, vai ao assistente do servidor, e a resposta volta como mensagem do "Assistente" no canal.
-pub fn on_text_message(app: &Arc<App>, guild_id: &str, channel_id: &str, author: &User, message_id: &str, content: &str) {
+/// Quem o assistente do servidor acabou de perguntar algo ("Quer que eu mande?"), por canal e pessoa, e até quando a
+/// resposta dela vale sem a palavra de ativação (na chamada) ou sem @assistente (no chat). Sem isso, o "sim" se
+/// perdia e a ação (mandar a mensagem, por exemplo) nunca acontecia.
+static ANSWERS: Mutex<Option<HashMap<(String, String), i64>>> = Mutex::new(None);
+/// Na chamada: quanto tempo depois de a fala dele acabar a resposta ainda vale.
+const ANSWER_VOICE_MS: i64 = 12_000;
+/// No chat: quanto tempo a próxima mensagem de quem pediu ainda é a resposta.
+const ANSWER_TEXT_MS: i64 = 120_000;
+
+/// A resposta do assistente termina numa pergunta (espera o "sim" ou o "não" de quem pediu).
+pub fn asks_back(answer: &str) -> bool {
+    let t = answer.trim_end();
+    let tail: String = t.chars().rev().take(160).collect::<Vec<_>>().into_iter().rev().collect();
+    t.ends_with('?') || tail.contains("? ")
+}
+
+fn expect_answer(channel: &str, user: &str, until: i64) {
+    let now = crate::now_ms();
+    let mut m = ANSWERS.lock().unwrap();
+    let m = m.get_or_insert_with(HashMap::new);
+    m.retain(|_, t| *t > now);
+    m.insert((channel.to_string(), user.to_string()), until);
+}
+
+fn answer_open(channel: &str, user: &str) -> bool {
+    ANSWERS.lock().unwrap().as_ref().and_then(|m| m.get(&(channel.to_string(), user.to_string()))).is_some_and(|t| *t > crate::now_ms())
+}
+
+/// A resposta esperada chegou: vale uma vez.
+fn take_answer(channel: &str, user: &str) -> bool {
+    let open = answer_open(channel, user);
+    if let Some(m) = ANSWERS.lock().unwrap().as_mut() {
+        m.remove(&(channel.to_string(), user.to_string()));
+    }
+    open
+}
+
+/// Uma mensagem nova num canal de texto de servidor (veja `Hub::handle`, `message:send`): com @assistente (ou em
+/// resposta a uma mensagem dele, ou logo depois de ele perguntar algo a quem escreveu) e a opção ligada no servidor,
+/// vai ao assistente do servidor, e a resposta volta como mensagem do "Assistente" no canal.
+pub fn on_text_message(app: &Arc<App>, guild_id: &str, channel_id: &str, author: &User, message_id: &str, content: &str, to_bot: bool) {
     if author.id == BOT_ID {
         return;
     }
-    let Some(asked) = text_mention(content) else { return };
+    let asked = match text_mention(content) {
+        Some(a) => a,
+        None if to_bot || take_answer(channel_id, &author.id) => content.split_whitespace().collect::<Vec<_>>().join(" "),
+        None => return,
+    };
+    if let Some(m) = ANSWERS.lock().unwrap().as_mut() {
+        m.remove(&(channel_id.to_string(), author.id.clone()));
+    }
     let (app, guild_id, channel_id, author, message_id) = (app.clone(), guild_id.to_string(), channel_id.to_string(), author.clone(), message_id.to_string());
     tokio::spawn(async move {
         let settings = guild_settings(&app, &guild_id).await;
@@ -1304,7 +1349,12 @@ pub fn on_text_message(app: &Arc<App>, guild_id: &str, channel_id: &str, author:
             let r = agent::ask_as_server(&app, &author, &ask).await;
             typing.abort();
             match r {
-                Ok(t) if !t.trim().is_empty() => t,
+                Ok(t) if !t.trim().is_empty() => {
+                    if asks_back(&t) {
+                        expect_answer(&channel_id, &author.id, crate::now_ms() + ANSWER_TEXT_MS);
+                    }
+                    t
+                }
                 Ok(_) => "Pronto.".to_string(),
                 Err(e) => {
                     eprintln!("assistente do servidor (@assistente): {e}");
@@ -2082,7 +2132,7 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
                                 expire_floor_later(&app, c);
                             }
                         }
-                        if (ch.is_none() && !wake_on) || armed_until > crate::now_ms() || woke {
+                        if (ch.is_none() && !wake_on) || armed_until > crate::now_ms() || woke || ch.is_some_and(|c| answer_open(c, &user.id)) {
                             let _ = send_json(&mut sink, json!({ "type": "partial", "text": text })).await;
                         }
                     }
@@ -2115,6 +2165,8 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
                             }
                             (Some(_), Some(rest)) => Some(rest),
                             (Some(_), None) if armed_until > now => Some(text.clone()),
+                            // o assistente acabou de perguntar algo a esta pessoa: a resposta vale sem a palavra
+                            (Some(c), None) if take_answer(c, &user.id) => Some(text.clone()),
                             (Some(_), None) => None,
                         };
                         // na janela, com um pedido ainda em andamento: uma frase de parar não vira outro pedido
@@ -2136,6 +2188,7 @@ async fn session(app: Arc<App>, socket: WebSocket, user: User, token: String, mo
                         };
                         armed_until = 0;
                         if let Some(c) = ch {
+                            take_answer(c, &user.id);
                             // o pedido terminou de ser ditado: os outros voltam a ser ouvidos
                             if release_floor(c, &user.id) {
                                 announce_floor(&app, c, None);
@@ -2284,12 +2337,21 @@ impl Job {
                 if let Some(ch) = &channel {
                     let ms = (sp.bytes() as i64) * 1000 / (2 * voice_models::TTS_RATE as i64);
                     extend_speaking(ch, &id, started + ms + 1500);
+                    // perguntou algo ("Quer que eu mande?"): quem pediu responde sem a palavra de ativação
+                    if !failed && asks_back(&say) {
+                        expect_answer(ch, &self.user.id, started + ms + 1500 + ANSWER_VOICE_MS);
+                    }
                 }
             }
             Err(e) => {
                 eprintln!("assistente por voz: não deu para gerar a voz: {e}");
                 let _ = self.out.send(json!({ "type": "error", "error": "Não deu para gerar a voz agora.", "text": say }));
                 self.to_call(json!({ "state": "error", "ask": command, "text": say }));
+                if let (Some(ch), false) = (&channel, failed) {
+                    if asks_back(&say) {
+                        expect_answer(ch, &self.user.id, crate::now_ms() + ANSWER_VOICE_MS);
+                    }
+                }
             }
         }
         self.busy.store(false, Ordering::SeqCst);
@@ -2312,6 +2374,22 @@ mod tests {
         assert!(stop_hit("bom dia", &w, "assistente", "").is_none());
         assert_eq!(clean_stop_words(&["  Tá BOM! ".into(), "ta bom".into(), "".into()]).ok(), Some(vec!["ta bom".to_string()]));
         assert!(clean_stop_words(&["um dois tres quatro cinco seis".into()]).is_err());
+    }
+
+    #[test]
+    fn resposta_sem_chamar_de_novo() {
+        assert!(asks_back("Vou mandar \"oi\" para o João no #geral. Posso mandar?"));
+        assert!(asks_back("Quer que eu mande? Responda sim ou não."));
+        assert!(!asks_back("Pronto, mandei a mensagem."));
+        let (ch, u) = ("canal-resposta-teste", "pessoa-teste");
+        assert!(!take_answer(ch, u), "sem pergunta, nada a responder");
+        expect_answer(ch, u, crate::now_ms() + 5_000);
+        assert!(answer_open(ch, u));
+        assert!(!take_answer(ch, "outra-pessoa"), "só quem pediu responde");
+        assert!(take_answer(ch, u));
+        assert!(!take_answer(ch, u), "vale uma vez");
+        expect_answer(ch, u, crate::now_ms() - 1);
+        assert!(!take_answer(ch, u), "passou do prazo");
     }
 
     #[test]

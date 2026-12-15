@@ -2536,7 +2536,9 @@ export function createConnStore({ key, kind, base, primary = false }) {
         return notify(
           /iPhone|iPad|iPod/.test(navigator.userAgent)
             ? 'O iPhone e o iPad não deixam apps da web compartilharem a tela. Use o PadoSpeak no computador para transmitir (assistir funciona normalmente).'
-            : 'Este navegador não oferece compartilhar a tela. No Android, use o Chrome atualizado; no computador, o Chrome, o Edge ou o app PadoSpeak.',
+            : / PadoSpeakAndroid\/\d/.test(navigator.userAgent)
+              ? 'Atualize o app PadoSpeak para transmitir a tela pelo celular.'
+              : 'Este navegador não oferece compartilhar a tela. No Android, use o Chrome atualizado; no computador, o Chrome, o Edge ou o app PadoSpeak.',
           'info',
         );
       try {

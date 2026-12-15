@@ -5,6 +5,7 @@ import { PointMenu, Item } from './VoiceMenus.jsx';
 import { useStore, useStickerHome, STICKER_RE } from '../store.js';
 import { EMOTES, Emote, Floating } from './Emotes.jsx';
 import { useConn } from './conn.jsx';
+import { StillImg, useWindowActive } from './StillImg.jsx';
 import { magicEmoteKind, playMagic } from '../lib/magic.js';
 import { stickerUrl, stickerUrlNow } from '../lib/stickerCache.js';
 
@@ -120,13 +121,15 @@ function useStickerSrc(src) {
 /** Imagem de sticker (da coleção ou de uma mensagem) vinda do cache. */
 function CachedImg({ src, className, alt = '', onBroken }) {
   const { url, broken } = useStickerSrc(src);
+  // sticker animado: anima com a janela em foco; fora dela, fica no primeiro quadro
+  const active = useWindowActive();
   useEffect(() => {
     if (broken) onBroken?.();
   }, [broken]);
   if (broken) return null;
   // enquanto procura no cache: um espaço do tamanho do sticker, para a conversa não pular
   if (!url) return <span className={`${className} sticker-wait`} aria-hidden="true" />;
-  return <img className={className} src={url} alt={alt} draggable={false} />;
+  return <StillImg className={className} src={url} alt={alt} play={active} />;
 }
 
 export function StickerView({ sticker, base: fromBase }) {

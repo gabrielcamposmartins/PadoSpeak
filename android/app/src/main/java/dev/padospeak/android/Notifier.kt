@@ -36,6 +36,7 @@ object Notifier {
     const val CALL_ID = 1
     private const val RING_ID = 2
     const val CONN_ID = 3
+    const val SCREEN_ID = 5
     const val KEY_REPLY = "reply"
     private const val COLOR = 0xFFD93F3A.toInt()
     private val VIBRATE_MESSAGE = longArrayOf(0, 180, 90, 180)
@@ -311,6 +312,28 @@ object Notifier {
             .setSilent(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openIntent(ctx, null, CALL_ID + 10))
+            .build()
+    }
+
+    /** Transmitindo a tela (ScreenService): o aviso fica enquanto durar, com o botão de parar. */
+    fun screenNotification(ctx: Context): Notification {
+        val stop = PendingIntent.getService(
+            ctx,
+            SCREEN_ID,
+            Intent(ctx, ScreenService::class.java).setAction(ScreenService.ACTION_STOP),
+            IMMUTABLE,
+        )
+        return NotificationCompat.Builder(ctx, CH_CALL)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setColor(COLOR)
+            .setContentTitle(ctx.getString(R.string.screen_title))
+            .setContentText(ctx.getString(R.string.screen_text))
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setOngoing(true)
+            .setSilent(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setContentIntent(openIntent(ctx, null, SCREEN_ID + 10))
+            .addAction(0, ctx.getString(R.string.screen_stop), stop)
             .build()
     }
 

@@ -1,5 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
+// antes das telas: no app do Android, `getDisplayMedia` passa a existir (as telas conferem ao carregar)
+import './lib/androidScreen.js';
 import App from './App.jsx';
 import WindowFrame from './components/WindowFrame.jsx';
 import { isTauri } from './lib/env.js';

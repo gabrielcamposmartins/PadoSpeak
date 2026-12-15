@@ -9,6 +9,9 @@
     <string name="channel_call_desc">Mantém a chamada ligada com a tela apagada ou com outro app aberto</string>
     <string name="call_title">Em chamada no PadoSpeak</string>
     <string name="call_leave">Sair da chamada</string>
+    <string name="screen_title">Transmitindo a tela no PadoSpeak</string>
+    <string name="screen_text">Quem está na chamada vê a sua tela</string>
+    <string name="screen_stop">Parar</string>
     <string name="ring_answer">Atender</string>
     <string name="ring_decline">Recusar</string>
     <string name="offline_title">Sem conexão com o PadoSpeak</string>

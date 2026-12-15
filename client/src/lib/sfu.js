@@ -74,13 +74,19 @@ export class SfuLink {
   async start() {
     this.closePcs();
     const gen = (this.gen = (this.gen || 0) + 1);
+    // O nome desta ligação: o nó o põe em cada oferta, e a resposta o leva de volta. Uma oferta da ligação anterior
+    // que ainda estava a caminho (ou na fila) não é aplicada na nova; antes, a resposta dela não batia, o nó
+    // derrubava a ligação, ela era refeita e o ciclo se repetia (num aparelho mais lento, a chamada não firmava).
+    this.session = `${gen}.${Math.random().toString(36).slice(2, 10)}`;
     this.startedAt = Date.now();
     this.badSince = null;
     this.setState('connecting');
     if (!this.unsubs.length) {
       const on = (ev, fn) => this.unsubs.push(this.rt.on(ev, (d) => d?.node === this.node && fn(d)));
       on('sfu:offer', (d) => {
-        this.queue = this.queue.then(() => this.handleOffer(d)).catch((e) => console.warn('[sfu] oferta', e));
+        // a ligação em que a oferta chegou: se ela for refeita enquanto a oferta espera na fila, a oferta fica de fora
+        const at = this.gen;
+        this.queue = this.queue.then(() => this.handleOffer(d, at)).catch((e) => console.warn('[sfu] oferta', e));
       });
       on('sfu:viewers', (v) => {
         this.viewers = { camera: v.camera || 0, screen: v.screen || 0 };
@@ -112,7 +118,7 @@ export class SfuLink {
     const kept = [...this.sources.entries()];
     this.sources.clear();
     for (const [source, { track, stream, opts }] of kept) this.attach(source, track, stream, opts);
-    const res = await this.rt.request('sfu:join', { node: this.node });
+    const res = await this.rt.request('sfu:join', { node: this.node, session: this.session });
     if (gen !== this.gen) return;
     if (res?.error) {
       this.log?.(`SFU: ${res.error}`);
@@ -209,15 +215,17 @@ export class SfuLink {
 
   /* ---------------------------------------------------------- recebimento */
 
-  async handleOffer({ sdp, tracks }) {
+  async handleOffer({ sdp, tracks, session }, gen = this.gen) {
     const pc = this.sub;
     if (!pc || pc.signalingState === 'closed') return;
+    // De uma ligação anterior: pela fila (refeita enquanto esperava) ou pelo nome (os nós antigos não mandam).
+    if (gen !== this.gen || (session != null && session !== this.session)) return;
     // Antes da descrição: o `ontrack` (durante o setRemoteDescription) já sabe de quem é cada trilha.
     this.tracks = tracks || {};
     await pc.setRemoteDescription(sdp);
     await pc.setLocalDescription();
     if (pc !== this.sub) return;
-    this.rt.send('sfu:answer', { node: this.node, sdp: pc.localDescription });
+    this.rt.send('sfu:answer', { node: this.node, sdp: pc.localDescription, ...(session != null ? { session } : {}) });
   }
 
   /** O que eu quero receber de cada um: `{ peerId: { camera, screen, quality } }`. */

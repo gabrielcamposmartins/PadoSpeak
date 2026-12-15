@@ -10,6 +10,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import dev.padospeak.android.car.CarHub
@@ -60,8 +61,8 @@ object Bridge {
         this.web = web
         pageReady = false
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
-            WebViewCompat.addWebMessageListener(web, NAME, setOf(origin)) { _, message, sourceOrigin, isMainFrame, _ ->
-                if (isMainFrame && MainActivity.originOf(sourceOrigin) == origin) message.data?.let { handle(it) }
+            WebViewCompat.addWebMessageListener(web, NAME, setOf(origin)) { _, message, sourceOrigin, isMainFrame, reply ->
+                if (isMainFrame && MainActivity.originOf(sourceOrigin) == origin) message.data?.let { handle(it, reply) }
             }
         } else {
             // WebView muito antigo (sem atualização da Play Store): interface clássica, conferindo a origem.
@@ -73,6 +74,7 @@ object Bridge {
     fun detach() {
         web = null
         pageReady = false
+        ScreenService.stop(app)
         if (inCall) onCallState(false, false, null)
         ringing = null
         Notifier.cancelRing(app)
@@ -81,6 +83,8 @@ object Bridge {
     /** A página começou a carregar de novo (recarregar, outra página do servidor). */
     fun pageStarted() {
         pageReady = false
+        // a página nova não sabe da transmissão da anterior
+        ScreenService.stop(app)
     }
 
     /** Mensagem da interface clássica (chega fora da thread principal). */
@@ -91,7 +95,7 @@ object Bridge {
         }
     }
 
-    private fun handle(raw: String) {
+    private fun handle(raw: String, reply: JavaScriptReplyProxy? = null) {
         val m = try {
             JSONObject(raw)
         } catch (_: Exception) {
@@ -144,6 +148,16 @@ object Bridge {
             "nudge" -> if (!visible()) Notifier.nudge(app, m.optString("name"), m.optString("url"))
             "status" -> sendStatus()
             "fix" -> activity()?.fix(m.optString("what"))
+            "screen:start" -> {
+                screenReply = reply
+                val a = activity()
+                when {
+                    reply == null -> screenError("NotSupportedError", "Atualize o WebView do Android para transmitir a tela.")
+                    a == null || !visible() -> screenError("NotAllowedError", "Abra o PadoSpeak para começar a transmitir a tela.")
+                    else -> a.askScreen(m.optInt("maxLong", 1280), m.optInt("fps", 15), m.optBoolean("audio"))
+                }
+            }
+            "screen:stop" -> ScreenService.stop(app)
             else -> CarHub.handle(m.optString("type"), m)
         }
     }
@@ -198,6 +212,7 @@ object Bridge {
             }
         } else if (inCall) {
             app.stopService(Intent(app, CallService::class.java))
+            ScreenService.stop(app)
         }
         val changed = inCall != active
         inCall = active
@@ -257,6 +272,57 @@ object Bridge {
             val fallback = intent.getStringExtra("browser_fallback_url")
             if (fallback != null && fallback.startsWith("http")) openOutside(Uri.parse(fallback))
             else Toast.makeText(app, app.getString(R.string.no_app_to_open), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // ---------- Transmitir a tela (ScreenService, client/src/lib/androidScreen.js) ----------
+
+    /** Por onde as imagens e o som da tela voltam para a página (a resposta do WebMessageListener). */
+    @Volatile
+    private var screenReply: JavaScriptReplyProxy? = null
+    /** Mensagens da tela esperando a thread principal: com muitas, a imagem nova fica de fora (o som não). */
+    private val screenQueued = java.util.concurrent.atomic.AtomicInteger()
+    private val binary: Boolean by lazy { WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_ARRAY_BUFFER) }
+
+    /** O app sabe transmitir a tela neste WebView (vai no user agent; a página confere). */
+    fun screenSupported(): Boolean = WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)
+
+    fun screenStarted(width: Int, height: Int, audio: Boolean) =
+        send(JSONObject().put("type", "screen:started").put("width", width).put("height", height).put("audio", audio))
+
+    fun screenSize(width: Int, height: Int) = send(JSONObject().put("type", "screen:size").put("width", width).put("height", height))
+
+    fun screenError(name: String, message: String) {
+        send(JSONObject().put("type", "screen:error").put("name", name).put("message", message))
+    }
+
+    fun screenEnded() {
+        send("screen:ended")
+        main.post { screenReply = null }
+    }
+
+    /** Uma imagem (1, JPEG) ou um pedaço de som (2, PCM) para a página, de qualquer thread. */
+    fun screenData(kind: Int, data: ByteArray) {
+        if (screenReply == null) return
+        if (kind == 1 && screenQueued.get() > 2) return
+        val msg = ByteArray(data.size + 1)
+        msg[0] = kind.toByte()
+        System.arraycopy(data, 0, msg, 1, data.size)
+        screenQueued.incrementAndGet()
+        main.post {
+            try {
+                val reply = screenReply ?: return@post
+                if (binary) {
+                    reply.postMessage(msg)
+                } else {
+                    val b64 = android.util.Base64.encodeToString(data, android.util.Base64.NO_WRAP)
+                    reply.postMessage((if (kind == 1) "v" else "a") + b64)
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("PadoSpeak", "tela: ponte", e)
+            } finally {
+                screenQueued.decrementAndGet()
+            }
         }
     }
 

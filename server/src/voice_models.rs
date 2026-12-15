@@ -196,14 +196,9 @@ pub async fn open_asr(app: &App) -> Result<Asr, String> {
     Ok(Asr { tx, rx })
 }
 
-/// As respostas curtas que o assistente mais fala (das ações, na chamada): a voz delas fica gerada e guardada (veja
-/// `speak`), e o assistente do servidor é orientado a responder com elas quando o pedido é uma ação.
-pub const CANNED: &[&str] = &[
-    "Pronto.",
-    "Feito.",
-    "Canal criado.",
-    "Canal apagado.",
-    "Mensagem enviada.",
+/// As confirmações das ações com música, na chamada: a voz delas fica gerada e guardada (veja `speak`), e o assistente
+/// do servidor é orientado a responder com elas só quando o pedido é sobre música (o resto ele responde de fato).
+pub const CANNED_MUSIC: &[&str] = &[
     "Música tocando.",
     "Música na fila.",
     "Música tocando, mas não tenho certeza se é a certa.",
@@ -216,13 +211,10 @@ pub const CANNED: &[&str] = &[
     "Música pulada.",
     "Fila limpa.",
     "Volume ajustado.",
-    "Lembrete criado.",
-    "Tarefa agendada.",
-    "Ligando.",
-    "Não consegui fazer isso agora.",
-    "Você não tem permissão para isso.",
-    "Não entendi o pedido.",
 ];
+
+/// As falas que o próprio app usa quando não há resposta ("Pronto.") ou quando algo dá errado; a voz também fica guardada.
+const CANNED_FALLBACK: &[&str] = &["Pronto.", "Não consegui fazer isso agora."];
 
 /// Até quantas letras uma fala vai para o cache (as respostas curtas; as longas quase nunca se repetem).
 const CACHE_CHARS: usize = 90;
@@ -276,14 +268,14 @@ async fn cache_store(dir: std::path::PathBuf, file: &std::path::Path, pcm: &[u8]
     }
 }
 
-/// Gera e guarda, em segundo plano e uma de cada vez, as respostas prontas (`CANNED`) que ainda faltam para esta voz.
+/// Gera e guarda, em segundo plano e uma de cada vez, as respostas prontas (`CANNED_MUSIC` e as do app) que ainda faltam para esta voz.
 pub fn warm(app: &std::sync::Arc<App>, speaker: &str) {
     if route(app).is_none() || !WARMING.lock().unwrap().get_or_insert_with(Default::default).insert(speaker.to_string()) {
         return;
     }
     let (app, speaker) = (app.clone(), speaker.to_string());
     tokio::spawn(async move {
-        for text in CANNED {
+        for text in CANNED_MUSIC.iter().chain(CANNED_FALLBACK) {
             let Some(file) = cache_file(&app, text, &speaker) else { continue };
             if tokio::fs::try_exists(&file).await.unwrap_or(false) {
                 continue;

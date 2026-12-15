@@ -149,9 +149,10 @@ pub struct Want {
 }
 
 enum Cmd {
-    Join { conn: String, room: String },
+    /// `session`: o nome que o app deu a esta ligação; vai em cada oferta e volta na resposta (veja `Peer::session`).
+    Join { conn: String, room: String, session: Option<String> },
     Publish { conn: String, offer: SdpOffer, tracks: Vec<PubTrack>, reply: oneshot::Sender<Result<SdpAnswer, String>> },
-    Answer { conn: String, answer: SdpAnswer },
+    Answer { conn: String, answer: SdpAnswer, session: Option<String> },
     Want { conn: String, wants: HashMap<String, Want> },
     Leave { conn: String },
     Rekey { old: String, new: String },
@@ -220,8 +221,8 @@ impl Sfu {
     }
 
     /// Começa (ou recomeça) a parte desta conexão no SFU: o servidor oferece a conexão de recebimento.
-    pub fn join(&self, conn: &str, room: &str) {
-        let _ = self.tx.send(Cmd::Join { conn: conn.into(), room: room.into() });
+    pub fn join(&self, conn: &str, room: &str, session: Option<String>) {
+        let _ = self.tx.send(Cmd::Join { conn: conn.into(), room: room.into(), session });
     }
 
     /// Oferta da conexão de envio: devolve a resposta.
@@ -234,8 +235,8 @@ impl Sfu {
         }
     }
 
-    pub fn answer(&self, conn: &str, answer: SdpAnswer) {
-        let _ = self.tx.send(Cmd::Answer { conn: conn.into(), answer });
+    pub fn answer(&self, conn: &str, answer: SdpAnswer, session: Option<String>) {
+        let _ = self.tx.send(Cmd::Answer { conn: conn.into(), answer, session });
     }
 
     pub fn want(&self, conn: &str, wants: HashMap<String, Want>) {
@@ -406,6 +407,10 @@ struct Peer {
     /// Por conexão de quem envia.
     wants: HashMap<String, Want>,
     viewers: (usize, usize),
+    /// O nome que o app deu a esta ligação (cada `sfu:join` dele tem um). Sem ele, uma oferta da ligação anterior
+    /// que ainda estava a caminho era respondida pela ligação nova, a resposta não batia, o SFU derrubava a ligação
+    /// (`lose`), o app refazia, e o ciclo se repetia: num aparelho mais lento, a chamada nunca firmava.
+    session: Option<String>,
 }
 
 impl Peer {
@@ -573,7 +578,7 @@ impl State {
 
     fn command(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Join { conn, room } => {
+            Cmd::Join { conn, room, session } => {
                 self.remove_conn(&conn);
                 let pid = self.next_pid;
                 self.next_pid += 1;
@@ -590,6 +595,7 @@ impl State {
                     beat_at: Instant::now(),
                     wants: HashMap::new(),
                     viewers: (0, 0),
+                    session,
                 };
                 self.peers.insert(pid, peer);
                 self.by_conn.insert(conn, pid);
@@ -625,9 +631,15 @@ impl State {
             Cmd::Publish { conn, offer, tracks, reply } => {
                 let _ = reply.send(self.publish(&conn, offer, tracks));
             }
-            Cmd::Answer { conn, answer } => {
+            Cmd::Answer { conn, answer, session } => {
                 let Some(&pid) = self.by_conn.get(&conn) else { return };
                 let peer = self.peers.get_mut(&pid).unwrap();
+                // a resposta de uma ligação anterior do mesmo app (chegou atrasada): não é desta, fica de fora
+                if let (Some(a), Some(b)) = (&session, &peer.session) {
+                    if a != b {
+                        return;
+                    }
+                }
                 let Some((pending, _)) = peer.pending.take() else { return };
                 if let Err(e) = peer.sub.rtc.sdp_api().accept_answer(pending, answer) {
                     eprintln!("[sfu] resposta recusada ({}): {e}", peer.conn);
@@ -1117,7 +1129,7 @@ impl State {
             })
             .collect();
         let offer = serde_json::to_value(&offer).unwrap_or(Value::Null);
-        self.send(&me.conn, "sfu:offer", json!({ "sdp": offer, "tracks": tracks }));
+        self.send(&me.conn, "sfu:offer", json!({ "sdp": offer, "tracks": tracks, "session": me.session }));
         self.touched.insert((pid, Side::Sub));
     }
 
@@ -1151,6 +1163,56 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A próxima mensagem do SFU para `conn` do tipo `ev` (as outras são puladas), ou `None` se nada chegar a tempo.
+    async fn next_event(rx: &mut UnboundedReceiver<(String, String)>, conn: &str, ev: &str, ms: u64) -> Option<Value> {
+        let until = tokio::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let (to, raw) = tokio::time::timeout_at(until, rx.recv()).await.ok()??;
+            let v: Value = serde_json::from_str(&raw).ok()?;
+            if to == conn && v["ev"] == ev {
+                return Some(v);
+            }
+        }
+    }
+
+    /// Um app (str0m no papel do navegador) responde uma oferta do SFU.
+    fn answer_for(offer: &Value) -> SdpAnswer {
+        let offer: SdpOffer = serde_json::from_value(offer.clone()).unwrap();
+        let provider = Arc::new(str0m::crypto::from_feature_flags());
+        let mut app = Rtc::builder().set_crypto_provider(provider).build(Instant::now());
+        app.sdp_api().accept_offer(offer).unwrap()
+    }
+
+    #[tokio::test]
+    async fn resposta_de_outra_ligacao_fica_de_fora() {
+        let (out, mut rx) = unbounded_channel();
+        let stop = CancellationToken::new();
+        let cfg = SfuConfig { port: 0, ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)], bind: IpAddr::V4(Ipv4Addr::LOCALHOST) };
+        let sfu = Sfu::start(cfg, out, &stop).unwrap();
+
+        sfu.join("c1", "sala", Some("s1".into()));
+        let offer = next_event(&mut rx, "c1", "sfu:offer", 2000).await.expect("a oferta");
+        assert_eq!(offer["d"]["session"], "s1", "a oferta leva o nome da ligação");
+
+        // a resposta de uma ligação anterior (outra oferta): ignorada, sem derrubar
+        sfu.join("c2", "outra", None);
+        let other = next_event(&mut rx, "c2", "sfu:offer", 2000).await.expect("a oferta da outra");
+        sfu.answer("c1", answer_for(&other["d"]["sdp"]), Some("s0".into()));
+        assert!(next_event(&mut rx, "c1", "sfu:lost", 300).await.is_none(), "nada de sfu:lost");
+
+        // a resposta certa ainda vale (a oferta continuava esperando)
+        sfu.answer("c1", answer_for(&offer["d"]["sdp"]), Some("s1".into()));
+        assert!(next_event(&mut rx, "c1", "sfu:lost", 300).await.is_none(), "aceita, sem sfu:lost");
+
+        // sem nome (app antigo), uma resposta que não bate derruba a ligação, como antes
+        sfu.join("c3", "sala3", None);
+        let o3 = next_event(&mut rx, "c3", "sfu:offer", 2000).await.expect("a oferta da c3");
+        assert!(o3["d"]["session"].is_null());
+        sfu.answer("c3", answer_for(&other["d"]["sdp"]), None);
+        assert!(next_event(&mut rx, "c3", "sfu:lost", 1000).await.is_some(), "sfu:lost");
+        stop.cancel();
+    }
 
     #[test]
     fn camadas_do_simulcast() {

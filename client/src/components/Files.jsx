@@ -7,6 +7,7 @@ import { Download, ArrowDown, FileText, FileArchive, File as FileIcon, X, Extern
 import { startDownload, useDownload, useDownloads, percent } from '../lib/download.js';
 import { FILE_RE, VOICE_RE, NSFW_PREFIX } from '../store.js';
 import { useConn } from './conn.jsx';
+import { StillImg, useWindowActive } from './StillImg.jsx';
 import { useVoiceTranscript } from './Transcribe.jsx';
 
 export const parseFile = (content) => {
@@ -468,6 +469,8 @@ function FileContent({ file }) {
   const fileUrl = useC((s) => s.fileUrl);
   const [big, setBig] = useState(false);
   const [broken, setBroken] = useState(false);
+  // GIF/WebP animado: anima com a janela em foco; fora dela, fica no primeiro quadro
+  const active = useWindowActive();
   const src = fileUrl(file.id);
   const download = fileUrl(file.id, true);
   const kind = file.mime.split('/')[0];
@@ -494,7 +497,11 @@ function FileContent({ file }) {
     return (
       <>
         <button type="button" className="file-image" onClick={() => setBig(true)} title={`${file.name} · ${fmtSize(file.size)}`}>
-          <img src={src} alt={file.name} loading="lazy" onError={() => setBroken(true)} />
+          {/^image\/(gif|webp)$/.test(file.mime || '') ? (
+            <StillImg src={src} alt={file.name} loading="lazy" play={active} onError={() => setBroken(true)} />
+          ) : (
+            <img src={src} alt={file.name} loading="lazy" onError={() => setBroken(true)} />
+          )}
         </button>
         {big && <Lightbox src={src} name={file.name} download={download} size={file.size} onClose={() => setBig(false)} />}
       </>

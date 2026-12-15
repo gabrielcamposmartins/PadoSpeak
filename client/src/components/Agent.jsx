@@ -297,6 +297,14 @@ export default function AgentPopover({ page = false }) {
       if (res?.error) setError(res.error);
     } catch (e) {
       setError(e.message);
+      // o pedido não foi: o texto volta para a caixa (se nada novo foi escrito nela), para mandar de novo
+      if (shown) {
+        setTextState((cur) => {
+          if (cur.trim()) return cur;
+          saveCached('Draft', shown);
+          return shown;
+        });
+      }
       load();
     } finally {
       setSending(false);

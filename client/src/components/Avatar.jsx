@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { FormattedText } from './Emotes.jsx';
 import { plain } from '../lib/text.js';
 import { useConn } from './conn.jsx';
+import { StillImg, useWindowActive } from './StillImg.jsx';
 
 /** Dados mais recentes de um usuário (nome/foto podem ter mudado depois que a mensagem chegou). */
 export function useUser(user) {
@@ -100,6 +101,9 @@ export default function Avatar({ user: given, size = 40, status, frame = true, s
   const withToken = useC((s) => s.withToken);
   const auto = usePresence(frame && status == null && online == null ? user?.id : null);
   const [broken, setBroken] = useState(null);
+  // foto animada: parada, e anima só com o mouse por cima (e com a janela em foco)
+  const [hover, setHover] = useState(false);
+  const active = useWindowActive();
   const name = plain(user?.displayName) || user?.username || '?';
   // Foto deste servidor: vai com o login (quem esconde o perfil de alguém só mostra a foto a quem pode ver).
   const own = user?.avatarUrl && !/^https?:/.test(user.avatarUrl) && (!base || base === connBase);
@@ -121,7 +125,12 @@ export default function Avatar({ user: given, size = 40, status, frame = true, s
       }}
     >
       {showImg ? (
-        <img src={src} alt="" onError={() => setBroken(src)} draggable={false} />
+        <StillImg
+          src={src}
+          play={hover && active}
+          max={Math.min(256, Math.ceil(size * (window.devicePixelRatio || 1)))}
+          onError={() => setBroken(src)}
+        />
       ) : (
         name.slice(0, 1).toUpperCase()
       )}
@@ -142,6 +151,8 @@ export default function Avatar({ user: given, size = 40, status, frame = true, s
       className={`avatar${frame ? ` frame ${st}` : ''}${speaking ? ' talk' : ''}${onClick ? ' clickable' : ''}`}
       style={frame ? { padding: pad, borderRadius: radius + pad } : undefined}
       title={name}
+      onMouseEnter={showImg ? () => setHover(true) : undefined}
+      onMouseLeave={showImg ? () => setHover(false) : undefined}
       {...interactive}
     >
       {pic}

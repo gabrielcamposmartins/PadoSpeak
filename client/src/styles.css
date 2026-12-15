@@ -1120,7 +1120,8 @@ code {
   border-bottom-right-radius: 50% 8px;
   pointer-events: none;
 }
-.pic img {
+.pic img,
+.pic canvas {
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -6539,7 +6540,8 @@ html[data-touch] .sticker-picker .aero-tabs .tab {
   border: 1px solid transparent;
   overflow: hidden;
 }
-.sticker-tile img {
+.sticker-tile img,
+.sticker-tile canvas {
   width: 100%;
   height: 100%;
   object-fit: contain;
@@ -7581,7 +7583,8 @@ html[data-layout='phone'] .auth-page {
   max-width: min(360px, 100%);
   cursor: zoom-in;
 }
-.file-image img {
+.file-image img,
+.file-image canvas {
   display: block;
   max-width: 100%;
   max-height: 320px;
@@ -14777,11 +14780,13 @@ html.framed .profile-bar > .agent-top {
   padding-top: 6px;
   border-top: 1px solid var(--glass-border);
 }
-/* o estado e os botões na mesma linha; a dica ("diga …") vai na linha de baixo */
+/* o estado e os botões na mesma linha; a dica ("diga …") vai na linha de baixo. Quando os botões não cabem ao lado
+   do estado (o "Parar" aparece enquanto o assistente fala), eles descem: o estado nunca é espremido a ponto de
+   quebrar letra por letra */
 .agent-top-row {
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 4px 8px;
   /* 36 px + 6 px de cada lado + a borda = 50 px, a altura das opções de áudio */
   min-height: 36px;
@@ -14802,9 +14807,9 @@ html.framed .profile-bar > .agent-top {
 }
 .agent-top-label {
   flex: 1 1 auto;
-  min-width: 0;
+  min-width: min(11em, 100%);
   font-weight: 600;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 .agent-top-label small {
   font-weight: 400;
@@ -14813,7 +14818,9 @@ html.framed .profile-bar > .agent-top {
 .agent-top-actions {
   flex: none;
   display: inline-flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: 100%;
   gap: 4px;
   margin-left: auto;
 }

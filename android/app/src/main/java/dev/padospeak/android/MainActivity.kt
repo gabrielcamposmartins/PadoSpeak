@@ -157,6 +157,47 @@ class MainActivity : ComponentActivity() {
 
     private val askNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
+    /** O pedido de transmitir a tela esperando a resposta do Android: maior lado, fps e se vai com som. */
+    private var screenAsk: Triple<Int, Int, Boolean>? = null
+
+    private val askScreenCapture = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        val ask = screenAsk
+        screenAsk = null
+        val data = r.data
+        if (ask == null || r.resultCode != RESULT_OK || data == null) {
+            Bridge.screenError("NotAllowedError", "A transmissão da tela foi cancelada.")
+            return@registerForActivityResult
+        }
+        val intent = Intent(this, ScreenService::class.java)
+            .putExtra(ScreenService.EXTRA_CODE, r.resultCode)
+            .putExtra(ScreenService.EXTRA_DATA, data)
+            .putExtra(ScreenService.EXTRA_LONG, ask.first)
+            .putExtra(ScreenService.EXTRA_FPS, ask.second)
+            .putExtra(ScreenService.EXTRA_AUDIO, ask.third)
+        try {
+            ContextCompat.startForegroundService(this, intent)
+        } catch (e: Exception) {
+            android.util.Log.w("PadoSpeak", "tela", e)
+            Bridge.screenError("AbortError", "O Android não deixou começar a transmissão agora.")
+        }
+    }
+
+    /** A página quer transmitir a tela: o Android pergunta o que (a tela inteira ou um app) e avisa que vai gravar. */
+    fun askScreen(maxLong: Int, fps: Int, audio: Boolean) {
+        if (ScreenService.running) {
+            Bridge.screenError("InvalidStateError", "A tela já está sendo transmitida.")
+            return
+        }
+        screenAsk = Triple(maxLong, fps, audio)
+        try {
+            val mgr = getSystemService(android.media.projection.MediaProjectionManager::class.java)
+            askScreenCapture.launch(mgr.createScreenCaptureIntent())
+        } catch (e: Exception) {
+            screenAsk = null
+            Bridge.screenError("NotSupportedError", "Este celular não deixa capturar a tela.")
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         barTop = getColor(R.color.bar_top)
         barBottom = getColor(R.color.bar_bottom)

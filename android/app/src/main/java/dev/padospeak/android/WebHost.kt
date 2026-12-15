@@ -47,7 +47,9 @@ object WebHost {
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             // O layout do app já se ajusta; o tamanho de letra do sistema não deve quebrar as telas.
             textZoom = 100
-            userAgentString = "$userAgentString PadoSpeakAndroid/${BuildConfig.VERSION_NAME}"
+            // PadoSpeakScreen: este app transmite a tela (client/src/lib/androidScreen.js; os APKs antigos não)
+            val screen = if (Bridge.screenSupported()) " PadoSpeakScreen/1" else ""
+            userAgentString = "$userAgentString PadoSpeakAndroid/${BuildConfig.VERSION_NAME}$screen"
         }
         // O tema escuro é do próprio app (prefers-color-scheme), não o escurecimento automático do WebView.
         if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {

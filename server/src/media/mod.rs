@@ -48,11 +48,13 @@ type ApiResult<T> = Result<T, ApiError>;
 pub fn apply_cmd(sfu: &Sfu, op: &str, d: &Value) {
     let s = |k: &str| d.get(k).and_then(Value::as_str).unwrap_or_default();
     let conn = s("conn");
+    // o nome da ligação que o app deu (`sfu:join`); os apps antigos não mandam
+    let session = Some(s("session")).filter(|v| !v.is_empty() && v.len() <= 64).map(str::to_string);
     match op {
-        "join" if !conn.is_empty() => sfu.join(conn, s("room")),
+        "join" if !conn.is_empty() => sfu.join(conn, s("room"), session),
         "answer" if !conn.is_empty() => {
             if let Some(answer) = d.get("sdp").cloned().and_then(|v| serde_json::from_value(v).ok()) {
-                sfu.answer(conn, answer);
+                sfu.answer(conn, answer, session);
             }
         }
         "want" if !conn.is_empty() => {
