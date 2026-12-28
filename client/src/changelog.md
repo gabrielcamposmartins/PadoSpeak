@@ -1,5 +1,13 @@
 <!-- Notas de atualização mostradas no app (botão "!" no Início). A versão mais nova fica no topo. -->
 
+## 1.27.0 — 28/12/2026
+
+### Novidades
+- **Escolher a fonte**: em Configurações → Formatação de texto, a nova seção “Fonte” troca a fonte do app. Além da padrão, já dá para usar a Cascadia Mono. O assistente também troca a fonte quando você pede.
+
+### Correções
+- **Mensagens que não saíam**: hoje o servidor oficial ficou travado e as mensagens davam erro de “o banco de dados não respondeu a tempo”. O banco foi reiniciado, o servidor agora grava as mudanças em servidores e canais de uma vez só, e um vigia reinicia o banco sozinho se ele parar de responder de novo.
+
 ## 1.26.0 — 15/12/2026
 
 ### Novidades
