@@ -8,7 +8,8 @@
 //!
 //! O texto das mensagens é guardado cifrado (veja `crypto.rs`).
 use crate::crypto::Cipher;
-use libsql::{params::IntoParams, Builder, Connection, Database, Row};
+use libsql::params::{IntoParams, Params};
+use libsql::{Builder, Connection, Database, Row, Value};
 use serde::Serialize;
 use std::future::Future;
 use std::path::Path;
@@ -38,6 +39,118 @@ async fn limited_for<T>(limit: Duration, what: &str, work: impl Future<Output = 
 /// O erro veio do tempo limite (`limited`)?
 pub fn timed_out(e: &libsql::Error) -> bool {
     matches!(e, libsql::Error::ConnectionFailed(m) if m == DB_TIMEOUT_MESSAGE)
+}
+
+/// Várias gravações que valem juntas (tudo ou nada), mandadas ao banco num pedido só (`Db::write_batch`).
+///
+/// Por que não `conn.transaction()`: no banco remoto (o sqld da VM), a transação é uma conversa de vários
+/// pedidos HTTP (BEGIN, cada instrução, COMMIT). Se o tempo limite (`limited`) corta essa conversa no meio,
+/// o BEGIN fica aberto no sqld segurando a escrita até expirar, e o ROLLBACK que a biblioteca manda depois
+/// chega com a "baton" errada e é recusado. Foi o que travou o banco em 28/12/2026: as outras escritas
+/// ficaram esperando girando a CPU e a VM inteira parou. Aqui BEGIN, instruções e COMMIT vão juntos e o sqld
+/// executa tudo de uma vez; desistir de esperar não deixa nada aberto.
+///
+/// O lote da libsql não aceita parâmetros, então os valores entram no SQL como literais do SQLite
+/// (`literal`): texto entre aspas simples com as aspas de dentro dobradas (a única forma de escape do
+/// SQLite), bytes em `X'…'`. Nas instruções, use só `?1`, `?2`… (como no resto do código).
+#[derive(Default)]
+pub struct WriteBatch {
+    sql: String,
+}
+
+impl WriteBatch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Acrescenta uma instrução com parâmetros posicionais (`?1`, `?2`…).
+    pub fn add(&mut self, sql: &str, params: impl IntoParams) -> DbResult<()> {
+        let values = match params.into_params()? {
+            Params::None => Vec::new(),
+            Params::Positional(v) => v,
+            Params::Named(_) => return Err(misuse("use parâmetros posicionais (?1, ?2…)")),
+        };
+        self.sql.push_str(&bind(sql, &values)?);
+        self.sql.push_str(";\n");
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sql.is_empty()
+    }
+}
+
+fn misuse(msg: &str) -> libsql::Error {
+    libsql::Error::Misuse(format!("lote de gravações: {msg}"))
+}
+
+/// Troca cada `?N` pelo valor N como literal (fora de textos entre aspas simples e de nomes entre aspas
+/// duplas). Todo valor tem de ser usado: sobrar um é engano de quem montou a instrução.
+fn bind(sql: &str, values: &[Value]) -> DbResult<String> {
+    let mut out = String::with_capacity(sql.len() + 16 * values.len());
+    let mut used = vec![false; values.len()];
+    let mut quote: Option<char> = None;
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                out.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if c == '\'' || c == '"' => {
+                out.push(c);
+                quote = Some(c);
+            }
+            None if c == '?' => {
+                let mut digits = String::new();
+                while let Some(d) = chars.next_if(char::is_ascii_digit) {
+                    digits.push(d);
+                }
+                let n: usize = digits.parse().map_err(|_| misuse("use ?1, ?2… (com o número)"))?;
+                let i = n.checked_sub(1).filter(|i| *i < values.len()).ok_or_else(|| misuse("parâmetro sem valor"))?;
+                used[i] = true;
+                out.push_str(&literal(&values[i])?);
+            }
+            None => out.push(c),
+        }
+    }
+    if quote.is_some() {
+        return Err(misuse("aspas sem fechar"));
+    }
+    if used.contains(&false) {
+        return Err(misuse("sobrou parâmetro sem uso"));
+    }
+    Ok(out)
+}
+
+/// Um valor como literal do SQLite. Números negativos vão entre parênteses (`x -?1` não vira `x --1`,
+/// um comentário). Números com vírgula ficam de fora: o SQLite lê alguns deles com o último bit diferente
+/// (1.5e-300, por exemplo), e o lote gravaria um valor que não é o que veio; grave esses com `execute`.
+fn literal(v: &Value) -> DbResult<String> {
+    use std::fmt::Write;
+    Ok(match v {
+        Value::Null => "NULL".into(),
+        Value::Integer(i) if *i < 0 => format!("({i})"),
+        Value::Integer(i) => i.to_string(),
+        Value::Real(_) => return Err(misuse("número com vírgula não vai em lote (grave com execute)")),
+        Value::Text(s) => {
+            if s.contains('\0') {
+                return Err(misuse("texto com caractere nulo"));
+            }
+            format!("'{}'", s.replace('\'', "''"))
+        }
+        Value::Blob(b) => {
+            let mut s = String::with_capacity(b.len() * 2 + 3);
+            s.push_str("X'");
+            for byte in b {
+                let _ = write!(s, "{byte:02X}");
+            }
+            s.push('\'');
+            s
+        }
+    })
 }
 
 #[derive(Clone, Serialize)]
@@ -837,13 +950,12 @@ impl Db {
                 if pending.is_empty() {
                     break;
                 }
-                let conn = self.conn().await?;
-                let tx = conn.transaction().await?;
+                let mut batch = WriteBatch::new();
                 for (id, content) in &pending {
-                    tx.execute(&format!("UPDATE {table} SET content = ?1 WHERE id = ?2"), [self.cipher.seal(content).as_str(), id.as_str()])
-                        .await?;
+                    let sealed = self.cipher.seal(content);
+                    batch.add(&format!("UPDATE {table} SET content = ?1 WHERE id = ?2"), [sealed.as_str(), id.as_str()])?;
                 }
-                tx.commit().await?;
+                self.write_batch("cifrar mensagens antigas", batch).await?;
             }
         }
         Ok(warning)
@@ -908,6 +1020,14 @@ impl Db {
         limited(sql, async { self.conn().await?.execute(sql, params).await }).await
     }
 
+    /// Grava um `WriteBatch`: tudo ou nada, num pedido só. `what` diz o que era no log.
+    pub async fn write_batch(&self, what: &str, batch: WriteBatch) -> DbResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        limited(what, async { self.conn().await?.execute_transactional_batch(&batch.sql).await.map(drop) }).await
+    }
+
     pub async fn get_setting(&self, key: &str) -> DbResult<Option<String>> {
         self.query_one("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get::<String>(0)).await
     }
@@ -931,6 +1051,122 @@ mod tests {
         let work = std::future::pending::<DbResult<()>>();
         let err = limited_for(Duration::from_millis(20), "SELECT 1", work).await.unwrap_err();
         assert!(timed_out(&err));
+    }
+
+    /// Tabela de teste com um tipo de valor em cada coluna (recriada vazia).
+    async fn tabela(conn: &Connection) {
+        conn.execute("DROP TABLE IF EXISTS t", ()).await.unwrap();
+        conn.execute("CREATE TABLE t (n INTEGER PRIMARY KEY, a TEXT, b INTEGER, d BLOB)", ()).await.unwrap();
+    }
+
+    /// Banco em memória (uma conexão só: cada uma teria o próprio banco).
+    async fn memoria() -> Connection {
+        let db = Builder::new_local(":memory:").build().await.unwrap();
+        let conn = db.connect().unwrap();
+        tabela(&conn).await;
+        conn
+    }
+
+    #[test]
+    fn troca_os_parametros_pelo_numero_e_respeita_as_aspas() {
+        let v: Vec<Value> = (1..=10).map(Value::Integer).collect();
+        let sql = bind("SELECT ?10, ?1, '?2', \"?3\", 'it''s ?4', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9", &v).unwrap();
+        assert_eq!(sql, "SELECT 10, 1, '?2', \"?3\", 'it''s ?4', 2, 3, 4, 5, 6, 7, 8, 9");
+        assert!(bind("SELECT ?", &[Value::Integer(1)]).is_err());
+        assert!(bind("SELECT ?2", &[Value::Integer(1)]).is_err());
+        assert!(bind("SELECT ?0", &[Value::Integer(1)]).is_err());
+        assert!(bind("SELECT ?1", &[Value::Integer(1), Value::Integer(2)]).is_err());
+        assert!(bind("SELECT 'aberta", &[]).is_err());
+        assert!(literal(&Value::Text("a\0b".into())).is_err());
+        assert!(literal(&Value::Real(0.5)).is_err());
+    }
+
+    /// Grava textos e números difíceis num lote e confere que voltam iguais.
+    async fn confere_ida_e_volta(conn: &Connection) {
+        let textos = [
+            "simples",
+            "it's",
+            "''",
+            "x'); DROP TABLE t; --",
+            "?1 ?2 :nome @x $y",
+            "-- não é comentário",
+            "/* nem isto */",
+            "ção, 🎉 e \\ barra",
+            "linha\nquebrada\r\tcom tab",
+            "",
+        ];
+        let numeros = [0, 1, -1, 42, i64::MAX, i64::MIN];
+        let bytes = |n: usize| -> Vec<u8> { (0..=255u8).cycle().skip(n).take(n * 37).collect() };
+        let mut batch = WriteBatch::new();
+        for (n, a) in textos.iter().enumerate() {
+            let b = numeros[n % numeros.len()];
+            batch.add("INSERT INTO t (n, a, b, d) VALUES (?1, ?2, ?3, ?4)", libsql::params![n as i64, *a, b, bytes(n)]).unwrap();
+        }
+        // `-?1` com número negativo não pode virar `--` (comentário)
+        batch.add("UPDATE t SET b = b -?1 WHERE n = ?2", libsql::params![-5, 0]).unwrap();
+        batch.add("UPDATE t SET b = NULL WHERE n = ?1 AND a IS NOT ?2", libsql::params![99, Value::Null]).unwrap();
+        conn.execute_transactional_batch(&batch.sql).await.unwrap();
+
+        let mut rows = conn.query("SELECT n, a, b, d FROM t ORDER BY n", ()).await.unwrap();
+        let mut n = 0;
+        while let Some(r) = rows.next().await.unwrap() {
+            assert_eq!(r.get::<i64>(0).unwrap(), n as i64);
+            assert_eq!(r.get::<String>(1).unwrap(), textos[n]);
+            assert_eq!(r.get::<i64>(2).unwrap(), numeros[n % numeros.len()] + if n == 0 { 5 } else { 0 });
+            let lido = match r.get_value(3).unwrap() {
+                Value::Blob(b) => b,
+                Value::Null => Vec::new(),
+                outro => panic!("{outro:?}"),
+            };
+            assert_eq!(lido, bytes(n));
+            n += 1;
+        }
+        assert_eq!(n, textos.len());
+    }
+
+    /// Um lote com uma instrução que falha não grava nem as que vieram antes.
+    async fn confere_tudo_ou_nada(conn: &Connection) {
+        let mut batch = WriteBatch::new();
+        batch.add("INSERT INTO t (n, a) VALUES (?1, ?2)", libsql::params![1000, "primeira"]).unwrap();
+        batch.add("INSERT INTO nao_existe (x) VALUES (?1)", [1]).unwrap();
+        assert!(conn.execute_transactional_batch(&batch.sql).await.is_err());
+        let mut rows = conn.query("SELECT count(*) FROM t WHERE n = 1000", ()).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn lote_grava_os_valores_exatamente_como_vieram() {
+        confere_ida_e_volta(&memoria().await).await;
+    }
+
+    #[tokio::test]
+    async fn lote_com_erro_nao_grava_nada() {
+        confere_tudo_ou_nada(&memoria().await).await;
+    }
+
+    /// Os mesmos testes contra um sqld de verdade (o caminho da VM, por HTTP). Com um sqld no ar:
+    ///   docker run --rm -d --name sqld-teste -p 18080:8080 ghcr.io/tursodatabase/libsql-server:v0.24.33
+    ///   cargo test -p padospeak-server -- --ignored lote_no_sqld      (TESTE_SQLD_URL muda o endereço)
+    #[tokio::test]
+    #[ignore]
+    async fn lote_no_sqld() {
+        let url = std::env::var("TESTE_SQLD_URL").unwrap_or_else(|_| "http://127.0.0.1:18080".into());
+        let db = Builder::new_remote(url, String::new()).build().await.unwrap();
+        let conn = db.connect().unwrap();
+        tabela(&conn).await;
+        confere_ida_e_volta(&conn).await;
+        confere_tudo_ou_nada(&conn).await;
+        // com o tempo limite cortando a espera no meio, nada fica aberto: a próxima escrita passa na hora
+        let mut batch = WriteBatch::new();
+        for i in 0..300 {
+            batch.add("INSERT INTO t (n, a) VALUES (?1, ?2)", libsql::params![2000 + i, "x".repeat(2000)]).unwrap();
+        }
+        let sql = batch.sql;
+        let cortado = async { conn.execute_transactional_batch(&sql).await.map(drop) };
+        let _ = limited_for(Duration::from_millis(1), "lote cortado", cortado).await;
+        let outra = db.connect().unwrap();
+        let escrita = outra.execute("INSERT INTO t (n, a) VALUES (?1, ?2)", libsql::params![5000, "depois"]);
+        tokio::time::timeout(Duration::from_secs(3), escrita).await.expect("a escrita esperou uma trava presa").unwrap();
     }
 
     #[tokio::test]

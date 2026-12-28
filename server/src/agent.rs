@@ -3520,12 +3520,13 @@ pub(crate) fn tool_defs(ctx: &Ctx) -> Vec<Tool> {
         },
         Tool {
             name: "change_appearance",
-            desc: "Muda a aparência do app da pessoa (neste aparelho): tema, cor de destaque, cor dos painéis, tamanho da fonte, cena do perfil.",
+            desc: "Muda a aparência do app da pessoa (neste aparelho): tema, cor de destaque, cor dos painéis, fonte, tamanho da fonte, cena do perfil.",
             schema: obj(
                 json!({
                     "theme": { "type": "string", "enum": ["light", "dark", "system"] },
                     "accent": { "type": "string", "description": "#rrggbb, ou vazio para o padrão" },
                     "surface": { "type": "string", "description": "Cor dos painéis (o branco do tema claro e o azul-marinho do escuro; vale o tom): #rrggbb, ou vazio para o padrão" },
+                    "font_family": { "type": "string", "enum": ["default", "cascadia-mono"], "description": "Fonte do app (default = a padrão)" },
                     "font_scale": { "type": "number", "enum": [0.9, 1, 1.12, 1.25, 1.4] },
                     "scene": { "type": "string", "enum": SCENES },
                     "scene_on": { "type": "boolean", "description": "Mostrar a cena atrás do perfil" },
@@ -4332,7 +4333,7 @@ pub(crate) async fn execute(app: &Arc<App>, me: &User, token: &str, ctx: &Ctx, n
         "change_appearance" => {
             let mut patch = pick(
                 input,
-                &[("theme", "theme"), ("accent", "accent"), ("surface", "surface"), ("font_scale", "fontScale"), ("scene", "scene"), ("scene_on", "sceneOn")],
+                &[("theme", "theme"), ("accent", "accent"), ("surface", "surface"), ("font_family", "fontFamily"), ("font_scale", "fontScale"), ("scene", "scene"), ("scene_on", "sceneOn")],
             );
             for k in ["accent", "surface"] {
                 if patch[k].as_str() == Some("") {

@@ -153,12 +153,13 @@ sudo systemctl restart padospeak && journalctl -u padospeak -f
 
 O servidor padrão do app desktop roda na VM de Iowa pelo Compose de `deploy/vm/`: o `padospeak-server`
 e um banco Turso/libSQL (sqld) próprio, atrás do nginx de borda da VM, que termina o TLS (Let's Encrypt,
-renovado pelo timer `edge-certbot` do systemd).
+renovado pelo timer `edge-certbot` do systemd). O timer `padospeak-db-watchdog` testa o banco a cada minuto e
+reinicia o `padospeak-db` se ele parar de responder duas vezes seguidas (`journalctl -t padospeak-db-watchdog`).
 
 ```bash
 docker build -t us-central1-docker.pkg.dev/gen-lang-client-0425635607/padospeak/server:latest .
 docker push us-central1-docker.pkg.dev/gen-lang-client-0425635607/padospeak/server:latest
-gcloud compute scp deploy/vm/{compose.yml,padospeak.conf,deploy-vm.sh} instance-20260920-143727:padospeak-deploy/ --zone us-central1-a
+gcloud compute scp deploy/vm/{compose.yml,padospeak.conf,deploy-vm.sh,db-watchdog.sh,padospeak-db-watchdog.service,padospeak-db-watchdog.timer} instance-20260920-143727:padospeak-deploy/ --zone us-central1-a
 gcloud compute ssh instance-20260920-143727 --zone us-central1-a --command "bash padospeak-deploy/deploy-vm.sh"
 ```
 

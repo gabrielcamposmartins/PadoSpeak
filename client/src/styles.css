@@ -4,7 +4,9 @@
    os mesmos tokens (bloco DARK, repetido para o tema do sistema).
    ===================================================================== */
 :root {
-  --font: 'Segoe UI', 'Istok Web', system-ui, -apple-system, sans-serif;
+  /* a fonte do app; a escolhida em Configurações → Formatação de texto troca a --font (veja store.js) */
+  --font-default: 'Segoe UI', 'Istok Web', system-ui, -apple-system, sans-serif;
+  --font: var(--font-default);
   --mono: Consolas, 'Cascadia Mono', 'Cascadia Code', monospace;
 
   --ink: #0f3d61;
@@ -4157,6 +4159,13 @@ html:not([data-touch]) .channel:hover .call-timer:has(~ .ch-del) {
   .font-pick {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
+}
+.font-pick.families {
+  grid-template-columns: repeat(auto-fill, minmax(118px, 1fr));
+}
+.font-pick.families .font-opt-aa {
+  font-size: 20px;
+  font-weight: 600;
 }
 .theme-opt {
   display: flex;

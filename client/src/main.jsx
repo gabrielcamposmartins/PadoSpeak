@@ -19,6 +19,9 @@ import { watchForUpdates } from './lib/update.js';
 import { onNotificationClick } from './lib/background.js';
 import { watchSystemBars } from './lib/systemBars.js';
 import { initExternalLinks } from './lib/externalLinks.js';
+// Cascadia Mono (Configurações → Formatação de texto): só baixa quando é a fonte escolhida e não está no aparelho.
+import '@fontsource-variable/cascadia-mono/wght.css';
+import '@fontsource-variable/cascadia-mono/wght-italic.css';
 import './styles.css';
 
 // App desktop: título e botões da janela por cima da cena do topo (a janela não tem a moldura do Windows).

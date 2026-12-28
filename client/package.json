@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@fontsource-variable/cascadia-mono": "^5.3.1",
     "@mediapipe/tasks-vision": "1.2.2",
     "@sapphi-red/web-noise-suppressor": "^0.4.1",
     "@tauri-apps/api": "^2.12.3",

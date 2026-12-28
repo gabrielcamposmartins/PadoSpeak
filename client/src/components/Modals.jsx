@@ -78,6 +78,8 @@ import {
   setMyActivity,
   FONT_SCALES,
   fontScaleOf,
+  FONT_FAMILIES,
+  fontFamilyOf,
   agentOn,
   roleBits,
 } from '../store.js';
@@ -1292,7 +1294,7 @@ function AppsTab() {
   );
 }
 
-/** Tamanho da fonte, cores da paleta pessoal (Ctrl+1…8) e a lista de atalhos. */
+/** Fonte e tamanho da fonte, cores da paleta pessoal (Ctrl+1…8) e a lista de atalhos. */
 function TextFormatting() {
   const palette = usePalette();
   const set = (i, hex) => {
@@ -1302,8 +1304,31 @@ function TextFormatting() {
   };
   const isDefault = palette.every((c, i) => c.toLowerCase() === DEFAULT_PALETTE[i].toLowerCase());
   const fontScale = useStore((s) => fontScaleOf(s.prefs));
+  const fontFamily = useStore((s) => fontFamilyOf(s.prefs));
   return (
     <>
+      <div className="settings-sec">Fonte</div>
+      <div className="field">
+        <div className="font-pick families" role="radiogroup" aria-label="Fonte">
+          {FONT_FAMILIES.map(([id, name, stack]) => (
+            <button
+              key={id}
+              type="button"
+              role="radio"
+              aria-checked={fontFamily === id}
+              className={`font-opt${fontFamily === id ? ' on' : ''}`}
+              style={{ fontFamily: stack || 'var(--font-default)' }}
+              onClick={() => useStore.getState().setAppearance({ fontFamily: id })}
+            >
+              <span className="font-opt-aa" aria-hidden="true">
+                Aa
+              </span>
+              {name}
+            </button>
+          ))}
+        </div>
+        <small>As letras de todo o app, neste aparelho (os blocos de código continuam na fonte deles).</small>
+      </div>
       <div className="settings-sec">Tamanho da fonte</div>
       <div className="field">
         <div className="font-pick" role="radiogroup" aria-label="Tamanho da fonte">

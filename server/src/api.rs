@@ -800,40 +800,33 @@ async fn create_guild(
     let now = crate::now_ms();
     // Validade dos arquivos e das mensagens de voz: o padrão escolhido no painel do administrador do app.
     let policy = crate::files::Policy::load(&app).await;
-    crate::db::limited("criar servidor", async {
-        let conn = app.db.conn().await?;
-        let tx = conn.transaction().await?;
-        tx.execute(
-            "INSERT INTO guilds (id, name, icon_color, owner_id, invite_code, created_at, default_perms, file_ttl_ms, voice_ttl_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            libsql::params![
-                id.as_str(),
-                name,
-                random_color(),
-                user.id.as_str(),
-                invite_code(),
-                now,
-                perm::DEFAULT,
-                policy.guild.file_ttl_ms,
-                policy.guild.voice_ttl_ms
-            ],
-        )
-        .await?;
-        tx.execute(
-            "INSERT INTO guild_members (guild_id, user_id, joined_at) VALUES (?1, ?2, ?3)",
-            libsql::params![id.as_str(), user.id.as_str(), now],
-        )
-        .await?;
-        for (name, kind) in [("geral", "text"), ("Geral", "voice")] {
-            tx.execute(
-                "INSERT INTO channels (id, guild_id, name, type, position, created_at) VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-                libsql::params![new_id(), id.as_str(), name, kind, now],
-            )
-            .await?;
-        }
-        tx.commit().await
-    })
-    .await?;
+    let mut batch = crate::db::WriteBatch::new();
+    batch.add(
+        "INSERT INTO guilds (id, name, icon_color, owner_id, invite_code, created_at, default_perms, file_ttl_ms, voice_ttl_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        libsql::params![
+            id.as_str(),
+            name,
+            random_color(),
+            user.id.as_str(),
+            invite_code(),
+            now,
+            perm::DEFAULT,
+            policy.guild.file_ttl_ms,
+            policy.guild.voice_ttl_ms
+        ],
+    )?;
+    batch.add(
+        "INSERT INTO guild_members (guild_id, user_id, joined_at) VALUES (?1, ?2, ?3)",
+        libsql::params![id.as_str(), user.id.as_str(), now],
+    )?;
+    for (name, kind) in [("geral", "text"), ("Geral", "voice")] {
+        batch.add(
+            "INSERT INTO channels (id, guild_id, name, type, position, created_at) VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+            libsql::params![new_id(), id.as_str(), name, kind, now],
+        )?;
+    }
+    app.db.write_batch("criar servidor", batch).await?;
     app.hub.join_guild(&user.id, &id);
     let full = guild_full(&app, &id, &user.id).await?.ok_or_else(|| not_found("Servidor não encontrado"))?;
     Ok((StatusCode::CREATED, Json(full)))
@@ -907,17 +900,17 @@ async fn delete_guild(State(app): AppState, AuthUser(user, _): AuthUser, Path(id
     app.db.execute("DELETE FROM guild_icons WHERE guild_id = ?1", [id.as_str()]).await?;
     crate::roles::forget_guild(&app, &id).await?;
     // Exclusão explícita (não depende de ON DELETE CASCADE, que exige PRAGMA por conexão em modo remoto).
-    crate::db::limited("excluir servidor", async {
-        let conn = app.db.conn().await?;
-        let tx = conn.transaction().await?;
-        tx.execute("DELETE FROM pins WHERE channel_id IN (SELECT id FROM channels WHERE guild_id = ?1)", [id.as_str()]).await?;
-        tx.execute("DELETE FROM messages WHERE channel_id IN (SELECT id FROM channels WHERE guild_id = ?1)", [id.as_str()]).await?;
-        tx.execute("DELETE FROM channels WHERE guild_id = ?1", [id.as_str()]).await?;
-        tx.execute("DELETE FROM guild_members WHERE guild_id = ?1", [id.as_str()]).await?;
-        tx.execute("DELETE FROM guilds WHERE id = ?1", [id.as_str()]).await?;
-        tx.commit().await
-    })
-    .await?;
+    let mut batch = crate::db::WriteBatch::new();
+    for sql in [
+        "DELETE FROM pins WHERE channel_id IN (SELECT id FROM channels WHERE guild_id = ?1)",
+        "DELETE FROM messages WHERE channel_id IN (SELECT id FROM channels WHERE guild_id = ?1)",
+        "DELETE FROM channels WHERE guild_id = ?1",
+        "DELETE FROM guild_members WHERE guild_id = ?1",
+        "DELETE FROM guilds WHERE id = ?1",
+    ] {
+        batch.add(sql, [id.as_str()])?;
+    }
+    app.db.write_batch("excluir servidor", batch).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1378,35 +1371,28 @@ async fn create_channel(
         private: body.private,
         announce_join: true,
     };
-    crate::db::limited("criar canal", async {
-        let conn = app.db.conn().await?;
-        let tx = conn.transaction().await?;
-        tx.execute(
-            "INSERT INTO channels (id, guild_id, name, type, position, private, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            libsql::params![channel.id.as_str(), id.as_str(), channel.name.as_str(), kind, channel.position, body.private as i64, crate::now_ms()],
-        )
-        .await?;
-        if body.private {
-            for u in body.users.iter().take(500) {
-                // Só membros do servidor entram na lista.
-                tx.execute(
-                    "INSERT OR IGNORE INTO channel_access (channel_id, user_id)                  SELECT ?1, user_id FROM guild_members WHERE guild_id = ?2 AND user_id = ?3",
-                    [channel.id.as_str(), id.as_str(), u.as_str()],
-                )
-                .await?;
-            }
-            for r in body.roles.iter().take(MAX_CHANNEL_ROLES) {
-                // Só cargos deste servidor.
-                tx.execute(
-                    "INSERT OR IGNORE INTO channel_roles (channel_id, role_id) SELECT ?1, id FROM roles WHERE id = ?2 AND guild_id = ?3",
-                    [channel.id.as_str(), r.as_str(), id.as_str()],
-                )
-                .await?;
-            }
+    let mut batch = crate::db::WriteBatch::new();
+    batch.add(
+        "INSERT INTO channels (id, guild_id, name, type, position, private, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        libsql::params![channel.id.as_str(), id.as_str(), channel.name.as_str(), kind, channel.position, body.private as i64, crate::now_ms()],
+    )?;
+    if body.private {
+        for u in body.users.iter().take(500) {
+            // Só membros do servidor entram na lista.
+            batch.add(
+                "INSERT OR IGNORE INTO channel_access (channel_id, user_id) SELECT ?1, user_id FROM guild_members WHERE guild_id = ?2 AND user_id = ?3",
+                [channel.id.as_str(), id.as_str(), u.as_str()],
+            )?;
         }
-        tx.commit().await
-    })
-    .await?;
+        for r in body.roles.iter().take(MAX_CHANNEL_ROLES) {
+            // Só cargos deste servidor.
+            batch.add(
+                "INSERT OR IGNORE INTO channel_roles (channel_id, role_id) SELECT ?1, id FROM roles WHERE id = ?2 AND guild_id = ?3",
+                [channel.id.as_str(), r.as_str(), id.as_str()],
+            )?;
+        }
+    }
+    app.db.write_batch("criar canal", batch).await?;
     let roles = if by_role { channel_role_names(&app, &channel.id).await? } else { Vec::new() };
     app.audit(
         crate::audit::Entry::new(&id, "settings.channel_create", &user.id)
@@ -1443,19 +1429,14 @@ async fn order_channels(
 ) -> ApiResult<StatusCode> {
     require_perm(&app, &id, &user.id, perm::CHANNELS, "Você não tem permissão para reordenar canais").await?;
     let kind = if body.kind == "voice" { "voice" } else { "text" };
-    crate::db::limited("reordenar canais", async {
-        let conn = app.db.conn().await?;
-        let tx = conn.transaction().await?;
-        for (pos, channel_id) in body.ids.iter().take(500).enumerate() {
-            tx.execute(
-                "UPDATE channels SET position = ?1 WHERE id = ?2 AND guild_id = ?3 AND type = ?4",
-                libsql::params![pos as i64, channel_id.as_str(), id.as_str(), kind],
-            )
-            .await?;
-        }
-        tx.commit().await
-    })
-    .await?;
+    let mut batch = crate::db::WriteBatch::new();
+    for (pos, channel_id) in body.ids.iter().take(500).enumerate() {
+        batch.add(
+            "UPDATE channels SET position = ?1 WHERE id = ?2 AND guild_id = ?3 AND type = ?4",
+            libsql::params![pos as i64, channel_id.as_str(), id.as_str(), kind],
+        )?;
+    }
+    app.db.write_batch("reordenar canais", batch).await?;
     app.audit(crate::audit::Entry::new(&id, "settings.channel_order", &user.id).detail(json!({ "type": kind })));
     app.hub.to_guild(&id, "guild:refresh", json!({ "guildId": id }));
     Ok(StatusCode::NO_CONTENT)
@@ -1467,17 +1448,17 @@ async fn delete_channel(State(app): AppState, AuthUser(user, _): AuthUser, Path(
     app.hub.close_voice_channel(&ch.id);
     crate::files::delete_files(&app, "SELECT id FROM files WHERE channel_id = ?1", &id).await?;
     let by_role = !channel_role_names(&app, &id).await?.is_empty();
-    crate::db::limited("excluir canal", async {
-        let conn = app.db.conn().await?;
-        let tx = conn.transaction().await?;
-        tx.execute("DELETE FROM pins WHERE channel_id = ?1", [id.as_str()]).await?;
-        tx.execute("DELETE FROM messages WHERE channel_id = ?1", [id.as_str()]).await?;
-        tx.execute("DELETE FROM channels WHERE id = ?1", [id.as_str()]).await?;
-        tx.execute("DELETE FROM channel_access WHERE channel_id = ?1", [id.as_str()]).await?;
-        tx.execute("DELETE FROM channel_roles WHERE channel_id = ?1", [id.as_str()]).await?;
-        tx.commit().await
-    })
-    .await?;
+    let mut batch = crate::db::WriteBatch::new();
+    for sql in [
+        "DELETE FROM pins WHERE channel_id = ?1",
+        "DELETE FROM messages WHERE channel_id = ?1",
+        "DELETE FROM channels WHERE id = ?1",
+        "DELETE FROM channel_access WHERE channel_id = ?1",
+        "DELETE FROM channel_roles WHERE channel_id = ?1",
+    ] {
+        batch.add(sql, [id.as_str()])?;
+    }
+    app.db.write_batch("excluir canal", batch).await?;
     app.hub.to_guild(&ch.guild_id, "channel:deleted", json!({ "guildId": ch.guild_id, "channelId": ch.id }));
     app.audit(crate::audit::Entry::new(&ch.guild_id, "settings.channel_delete", &user.id).channel(&ch.id).detail(json!({ "name": ch.name, "type": ch.kind })));
     refresh_audiences(&app, Some(&ch.guild_id)).await?;
@@ -1551,36 +1532,30 @@ async fn set_channel_access(
     // os cargos só mudam com o módulo ligado (desligado, ficam como estavam para quando ele voltar)
     let roles = body.roles.as_ref().filter(|_| app.hub.modules().roles);
     let before = channel_role_names(&app, &id).await?;
-    crate::db::limited("escolher quem vê o canal", async {
-        let conn = app.db.conn().await?;
-        let tx = conn.transaction().await?;
-        tx.execute("UPDATE channels SET private = ?1 WHERE id = ?2", libsql::params![body.private as i64, id.as_str()]).await?;
-        tx.execute("DELETE FROM channel_access WHERE channel_id = ?1", [id.as_str()]).await?;
-        if !body.private || roles.is_some() {
-            tx.execute("DELETE FROM channel_roles WHERE channel_id = ?1", [id.as_str()]).await?;
+    let mut batch = crate::db::WriteBatch::new();
+    batch.add("UPDATE channels SET private = ?1 WHERE id = ?2", libsql::params![body.private as i64, id.as_str()])?;
+    batch.add("DELETE FROM channel_access WHERE channel_id = ?1", [id.as_str()])?;
+    if !body.private || roles.is_some() {
+        batch.add("DELETE FROM channel_roles WHERE channel_id = ?1", [id.as_str()])?;
+    }
+    if body.private {
+        for r in roles.into_iter().flatten().take(MAX_CHANNEL_ROLES) {
+            // Só cargos deste servidor.
+            batch.add(
+                "INSERT OR IGNORE INTO channel_roles (channel_id, role_id) SELECT ?1, id FROM roles WHERE id = ?2 AND guild_id = ?3",
+                [id.as_str(), r.as_str(), ch.guild_id.as_str()],
+            )?;
         }
-        if body.private {
-            for r in roles.into_iter().flatten().take(MAX_CHANNEL_ROLES) {
-                // Só cargos deste servidor.
-                tx.execute(
-                    "INSERT OR IGNORE INTO channel_roles (channel_id, role_id) SELECT ?1, id FROM roles WHERE id = ?2 AND guild_id = ?3",
-                    [id.as_str(), r.as_str(), ch.guild_id.as_str()],
-                )
-                .await?;
-            }
-            for u in body.users.iter().take(500) {
-                // Só membros do servidor entram na lista.
-                tx.execute(
-                    "INSERT OR IGNORE INTO channel_access (channel_id, user_id) \
-                     SELECT ?1, user_id FROM guild_members WHERE guild_id = ?2 AND user_id = ?3",
-                    [id.as_str(), ch.guild_id.as_str(), u.as_str()],
-                )
-                .await?;
-            }
+        for u in body.users.iter().take(500) {
+            // Só membros do servidor entram na lista.
+            batch.add(
+                "INSERT OR IGNORE INTO channel_access (channel_id, user_id) \
+                 SELECT ?1, user_id FROM guild_members WHERE guild_id = ?2 AND user_id = ?3",
+                [id.as_str(), ch.guild_id.as_str(), u.as_str()],
+            )?;
         }
-        tx.commit().await
-    })
-    .await?;
+    }
+    app.db.write_batch("escolher quem vê o canal", batch).await?;
     let after = channel_role_names(&app, &id).await?;
     app.audit(
         crate::audit::Entry::new(&ch.guild_id, "settings.channel_access", &user.id)

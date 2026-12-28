@@ -35,7 +35,10 @@ services:
     stop_grace_period: 15s
 
   db:
-    image: ghcr.io/tursodatabase/libsql-server:latest
+    # Versão fixa: com "latest", um pull qualquer trocaria o banco sem ninguém escolher (a "latest" do ghcr já é
+    # outra build). Para atualizar, troque aqui depois de testar. O padospeak-db-watchdog (veja db-watchdog.sh)
+    # reinicia o banco se ele travar.
+    image: ghcr.io/tursodatabase/libsql-server:v0.24.33
     container_name: padospeak-db
     restart: unless-stopped
     environment:

@@ -1,0 +1,11 @@
+# Vigia do banco do PadoSpeak: reinicia o padospeak-db quando ele para de responder (veja db-watchdog.sh).
+# Instalado na VM em /etc/systemd/system/padospeak-db-watchdog.service (com o .timer) pelo deploy-vm.sh.
+[Unit]
+Description=Vigia do banco do PadoSpeak (reinicia o padospeak-db travado)
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/padospeak-db-watchdog
+TimeoutStartSec=120

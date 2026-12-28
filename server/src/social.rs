@@ -235,19 +235,17 @@ async fn upload_avatar(State(app): AppState, AuthUser(me, _): AuthUser, body: By
     if body.len() > if animated { MAX_AVATAR_ANIMATED } else { MAX_AVATAR } {
         return Err(bad(if animated { "A foto animada deve ter até 2 MB" } else { "A imagem deve ter até 1 MB" }));
     }
-    crate::db::limited("trocar a foto", async {
-        let conn = app.db.conn().await?;
-        let tx = conn.transaction().await?;
-        tx.execute(
+    // Duas gravações avulsas, sem transação (veja `db::WriteBatch`): a imagem (até 2 MB) iria inteira como
+    // texto no SQL de um lote. Primeiro a imagem, depois a data: se a segunda falhar, o pedido dá erro e a
+    // pessoa tenta de novo; a foto nova só aparece para os outros quando a data muda.
+    app.db
+        .execute(
             "INSERT INTO avatars (user_id, mime, data) VALUES (?1, ?2, ?3) \
              ON CONFLICT(user_id) DO UPDATE SET mime = excluded.mime, data = excluded.data",
             libsql::params![me.id.as_str(), mime, body.to_vec()],
         )
         .await?;
-        tx.execute("UPDATE users SET avatar_at = ?1 WHERE id = ?2", libsql::params![crate::now_ms(), me.id.as_str()]).await?;
-        tx.commit().await
-    })
-    .await?;
+    app.db.execute("UPDATE users SET avatar_at = ?1 WHERE id = ?2", libsql::params![crate::now_ms(), me.id.as_str()]).await?;
     Ok(Json(broadcast_user(&app, &me.id).await?))
 }
 

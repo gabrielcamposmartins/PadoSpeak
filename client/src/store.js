@@ -82,6 +82,16 @@ export const FONT_SCALES = [
 ];
 export const fontScaleOf = (p) => (FONT_SCALES.some(([v]) => v === p.fontScale) ? p.fontScale : 1);
 
+/** Fontes do app (Configurações → Formatação de texto): id, nome e a pilha do CSS (null = a padrão do styles.css).
+ *  Para pôr outra fonte, acrescente uma linha aqui (e, se ela não vier no sistema, o `@font-face` em main.jsx).
+ *  O id também vai na ferramenta de aparência do assistente (server/src/agent.rs). */
+export const FONT_FAMILIES = [
+  ['default', 'Padrão', null],
+  // A do Windows primeiro; nos aparelhos sem ela (Android, Mac, Linux), a que vem com o app.
+  ['cascadia-mono', 'Cascadia Mono', "'Cascadia Mono', 'Cascadia Mono Variable', Consolas, monospace"],
+];
+export const fontFamilyOf = (p) => (FONT_FAMILIES.some(([id]) => id === p.fontFamily) ? p.fontFamily : 'default');
+
 /** Sons a partir da diferença entre dois estados da chamada (no máximo um por mudança). */
 function voiceSounds(prev, next, notify) {
   if (!prev?.channelId && next?.channelId) return playSound('join');
@@ -3933,6 +3943,10 @@ function applyAppearance(p) {
   root.dataset.scene = String(p.scene ?? 0);
   // Tamanho da fonte escolhido (o CSS multiplica todos os tamanhos de letra por ele; veja vite.config.js).
   root.style.setProperty('--fs-user', String(fontScaleOf(p)));
+  // Fonte escolhida: troca a `--font` de todo o app (a `--mono` dos códigos continua a mesma).
+  const family = FONT_FAMILIES.find(([id]) => id === fontFamilyOf(p))[2];
+  if (family) root.style.setProperty('--font', family);
+  else root.style.removeProperty('--font');
   // Cena do perfil desligada: a imagem de fundo cobre também o topo.
   root.toggleAttribute('data-scene-off', p.sceneOn === false);
   // Cor do sistema: o CSS deriva dela os tons de seleção, abas, links e a cena "Sistema".

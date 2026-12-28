@@ -1,7 +1,8 @@
 #!/bin/bash
 # Atualiza o servidor de comunidade do PadoSpeak na VM (Compose em /srv/padospeak).
 #
-# Rode na VM com compose.yml e padospeak.conf ao lado:   bash deploy-vm.sh
+# Rode na VM com compose.yml, padospeak.conf e os arquivos do vigia do banco (db-watchdog.sh,
+# padospeak-db-watchdog.service e .timer) ao lado:   bash deploy-vm.sh
 #
 # O TLS fica no nginx de borda (/srv/edge, Let's Encrypt); o servidor roda em HTTP na rede "edge".
 set -euo pipefail
@@ -42,6 +43,13 @@ for i in $(seq 40); do
   sudo docker logs padospeak-server 2>&1 | grep -q ' no ar em ' && break
   sleep 1
 done
+
+echo "=== vigia do banco (reinicia o padospeak-db se ele travar) ==="
+sudo install -m 755 "$HERE/db-watchdog.sh" /usr/local/bin/padospeak-db-watchdog
+sudo install -m 644 "$HERE/padospeak-db-watchdog.service" "$HERE/padospeak-db-watchdog.timer" /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now padospeak-db-watchdog.timer
+sudo /usr/local/bin/padospeak-db-watchdog && echo "banco respondendo"
 
 echo "=== nginx de borda ==="
 sudo install -m 644 "$HERE/padospeak.conf" /srv/edge/nginx/conf.d/padospeak.conf
